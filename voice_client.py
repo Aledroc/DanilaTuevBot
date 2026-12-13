@@ -1,5 +1,6 @@
 import base64
 import io
+import json
 import logging
 import re
 import subprocess
@@ -10,57 +11,22 @@ from pathlib import Path
 
 import requests
 
-try:
-    from gradio_client import Client, handle_file
-except ImportError:
-    Client, handle_file = None, None
-
-try:
-    import msgpack
-except ImportError:
-    msgpack = None
-
 from config import (
-    FISH_AUDIO_API_KEY,
-    FISH_AUDIO_TTS_URL,
-    OPENROUTER_API_KEY,
-    VOICE_ID,
     NORDROUTER_API_KEY,
     STT_API_URL,
     STT_MODEL,
     HUGGINGFACE_TOKEN,
 )
 
-F5_TTS_SPACE = "hugging-apps/f5-tts-russian-emotional"
-_f5_client = None
-_f5_client_init_failed = False
-OPENROUTER_TTS_URL = "https://openrouter.ai/api/v1/audio/speech"
-OPENROUTER_VOICE_MODEL = "fish-audio/s2.1-pro-free:free"
+QWEN3_TTS_HOST = "https://qwen-qwen3-tts.hf.space"
+QWEN3_DEFAULT_REF_URL = "https://raw.githubusercontent.com/Aledroc/DanilaTuevBot/main/voices/danila.ogg"
+_KNOWN_RAW_VOICES = {
+    "danila.ogg": "https://raw.githubusercontent.com/Aledroc/DanilaTuevBot/main/voices/danila.ogg",
+    "kirill.ogg": "https://raw.githubusercontent.com/Aledroc/DanilaTuevBot/main/voices/kirill.ogg",
+    "Valentin.ogg": "https://raw.githubusercontent.com/Aledroc/DanilaTuevBot/main/voices/Valentin.ogg",
+}
 _last_tts_call = 0.0
 _TTS_MIN_INTERVAL = 0.5
-
-
-def _get_f5_client():
-    """Возвращает инициализированный синглтон gradio_client для f5-tts-russian-emotional."""
-    global _f5_client, _f5_client_init_failed
-    if Client is None:
-        return None
-    if _f5_client is not None:
-        return _f5_client
-    if _f5_client_init_failed:
-        return None
-    try:
-        logging.info("Инициализация Gradio Client для F5-TTS (%s)...", F5_TTS_SPACE)
-        hf_tok = HUGGINGFACE_TOKEN or None
-        if hf_tok:
-            _f5_client = Client(F5_TTS_SPACE, token=hf_tok)
-        else:
-            _f5_client = Client(F5_TTS_SPACE)
-        return _f5_client
-    except Exception as exc:
-        logging.error("Не удалось подключиться к F5-TTS Hugging Face Space: %s", exc)
-        _f5_client_init_failed = True
-        return None
 
 
 def transcribe_audio(data: bytes, filename: str, mime: str, timeout: int = 60) -> str | None:
@@ -331,148 +297,6 @@ def _convert_audio_to_ogg(audio_bytes: bytes, timeout: int = 60) -> bytes | None
         return None
 
 
-def _fish_audio_tts(text: str, ref_b64: str = "", ref_mime: str = "audio/ogg",
-                    ref_transcript: str | None = None, reference_id: str | None = None,
-                    timeout: int = 60) -> bytes | None:
-    """Синтезирует речь через официальный API Fish Audio (https://api.fish.audio/v1/tts)."""
-    if not FISH_AUDIO_API_KEY:
-        logging.warning("Fish Audio TTS skipped: FISH_AUDIO_API_KEY is not configured")
-        return None
-
-    headers = {
-        "Authorization": f"Bearer {FISH_AUDIO_API_KEY}",
-        "model": "s2.1-pro-free",
-    }
-
-    # Если есть бинарный образец голоса и установлен msgpack, используем zero-shot voice cloning через msgpack
-    raw_audio_bytes = None
-    if ref_b64:
-        try:
-            raw_audio_bytes = base64.b64decode(ref_b64)
-        except Exception:
-            logging.exception("Failed to decode ref_b64 for Fish Audio")
-
-    try:
-        _throttle_tts()
-        if raw_audio_bytes and msgpack is not None:
-            # Zero-shot voice cloning с бинарным образцом через msgpack в полном соответствии с docs.fish.audio
-            headers["Content-Type"] = "application/msgpack"
-            ref_item = {"audio": raw_audio_bytes}
-            if ref_transcript:
-                ref_item["text"] = ref_transcript[:500]
-
-            payload = {
-                "text": text[:1500],
-                "format": "opus",
-                "references": [ref_item],
-                "temperature": 0.65,
-                "top_p": 0.8,
-                "latency": "balanced",
-                "normalize": True,
-                "chunk_length": 200,
-            }
-            if reference_id:
-                payload["reference_id"] = reference_id
-
-            packed_body = msgpack.packb(payload, use_bin_type=True)
-            response = requests.post(
-                FISH_AUDIO_TTS_URL,
-                headers=headers,
-                data=packed_body,
-                stream=True,
-                timeout=timeout,
-            )
-        else:
-            # Обычный синтез через JSON (с reference_id или дефолтным голосом Fish Audio)
-            headers["Content-Type"] = "application/json"
-            payload = {
-                "text": text[:1500],
-                "format": "opus",
-            }
-            if reference_id:
-                payload["reference_id"] = reference_id
-
-            response = requests.post(
-                FISH_AUDIO_TTS_URL,
-                headers=headers,
-                json=payload,
-                stream=True,
-                timeout=timeout,
-            )
-
-        chunks = []
-        for chunk in response.iter_content(chunk_size=16384):
-            if chunk:
-                chunks.append(chunk)
-        data = b"".join(chunks)
-
-        if response.status_code == 200 and data:
-            logging.info("Fish Audio TTS returned %d bytes", len(data))
-            if data.startswith(b"OggS"):
-                return data
-            converted = _convert_audio_to_ogg(data, timeout=timeout)
-            return converted or data
-
-        logging.error("Fish Audio TTS failed: HTTP %s %s", response.status_code, data[:300].decode("utf-8", errors="replace"))
-        return None
-    except Exception:
-        logging.exception("Fish Audio TTS request failed")
-        return None
-
-
-def _openrouter_tts(text: str, ref_b64: str = "", ref_mime: str = "audio/ogg",
-                    ref_transcript: str | None = None, timeout: int = 60) -> bytes | None:
-    """Fallback синтез речи через OpenRouter."""
-    if not OPENROUTER_API_KEY:
-        logging.warning("OpenRouter TTS skipped: OPENROUTER_API_KEY is not configured")
-        return None
-
-    input_references = []
-    if ref_b64:
-        input_references.append({
-            "type": "input_audio",
-            "input_audio": {"data": f"data:{ref_mime};base64,{ref_b64}"}
-        })
-    if ref_transcript:
-        input_references.append({"type": "text", "text": ref_transcript[:500]})
-
-    try:
-        _throttle_tts()
-        payload = {
-            "model": OPENROUTER_VOICE_MODEL,
-            "input": text[:1500],
-            "response_format": "mp3",
-            "temperature": 0.65,
-            "top_p": 0.8,
-            "chunk_length": 250,
-            "normalize": True,
-            "latency": "balanced",
-        }
-        if input_references:
-            payload["input_references"] = input_references
-
-        response = requests.post(
-            OPENROUTER_TTS_URL,
-            headers={
-                "Authorization": f"Bearer {OPENROUTER_API_KEY}",
-                "Content-Type": "application/json",
-            },
-            json=payload,
-            timeout=timeout,
-        )
-        if response.status_code != 200 or not response.content:
-            logging.error("OpenRouter TTS failed: HTTP %s %s", response.status_code, response.text[:300])
-            return None
-
-        mp3 = response.content
-        logging.info("OpenRouter TTS returned %d MP3 bytes", len(mp3))
-        converted = _convert_audio_to_ogg(mp3, timeout=timeout)
-        return converted
-    except Exception:
-        logging.exception("OpenRouter TTS request failed")
-        return None
-
-
 def _stitch_audio_streams(chunks: list[bytes]) -> bytes:
     """Объединяет несколько аудиопотоков (WAV или OGG Opus)."""
     if not chunks:
@@ -508,105 +332,344 @@ def _stitch_audio_streams(chunks: list[bytes]) -> bytes:
     return b"".join(valid)
 
 
-def _prepare_reference_for_f5(ref_b64: str = "", ref_mime: str = "audio/ogg",
-                              ref_transcript: str | None = None) -> tuple[str | None, str, bool]:
+def _hf_auth_headers() -> dict[str, str]:
+    """Возвращает заголовки авторизации Hugging Face, если настроен токен."""
+    if HUGGINGFACE_TOKEN:
+        return {"Authorization": f"Bearer {HUGGINGFACE_TOKEN}"}
+    return {}
+
+
+def _prepare_reference_for_qwen3(
+    ref_b64: str = "",
+    ref_mime: str = "audio/ogg",
+    ref_transcript: str | None = None,
+) -> tuple[dict, str]:
     """
-    Возвращает (ref_audio_path, ref_text, is_temp_file).
-    Если передан ref_b64, декодирует во временный файл.
-    Если не передан, использует локальный эталон voices/danila.ogg и voices/danila.txt.
+    Готовит Gradio FileData и транскрипт референса для Qwen/Qwen3-TTS.
+    Если ref_b64 совпадает с известным эталоном из voices/ — отдаёт прямую ссылку на GitHub.
+    Если передан кастомный ref_b64 — загружает его на /gradio_api/upload с fallback на Данилу.
     """
-    local_danila_ogg = Path("voices/danila.ogg")
     local_danila_txt = Path("voices/danila.txt")
+    transcript = (ref_transcript or "").strip()
+    if not transcript and local_danila_txt.exists():
+        try:
+            transcript = local_danila_txt.read_text(encoding="utf-8").strip()
+        except Exception:
+            pass
 
     if ref_b64:
         try:
-            data = base64.b64decode(ref_b64)
+            raw_bytes = base64.b64decode(ref_b64)
+            for filename, raw_url in _KNOWN_RAW_VOICES.items():
+                local_path = Path("voices") / filename
+                if local_path.exists():
+                    try:
+                        if raw_bytes == local_path.read_bytes():
+                            if not transcript:
+                                txt_path = local_path.with_suffix(".txt")
+                                if txt_path.exists():
+                                    transcript = txt_path.read_text(encoding="utf-8").strip()
+                            return {
+                                "path": raw_url,
+                                "url": raw_url,
+                                "meta": {"_type": "gradio.FileData"},
+                            }, transcript
+                    except Exception:
+                        pass
+
             ext = ".ogg"
-            if "wav" in (ref_mime or "").lower() or data.startswith(b"RIFF"):
+            mime = ref_mime or "audio/ogg"
+            if "wav" in mime.lower() or raw_bytes.startswith(b"RIFF"):
                 ext = ".wav"
-            elif "mp3" in (ref_mime or "").lower() or data.startswith(b"ID3"):
+                mime = "audio/wav"
+            elif "mp3" in mime.lower() or raw_bytes.startswith(b"ID3"):
                 ext = ".mp3"
-            tfile = tempfile.NamedTemporaryFile(delete=False, suffix=ext)
-            tfile.write(data)
-            tfile.flush()
-            tfile.close()
+                mime = "audio/mpeg"
 
-            transcript = (ref_transcript or "").strip()
-            if not transcript and local_danila_txt.exists():
-                transcript = local_danila_txt.read_text(encoding="utf-8").strip()
-            return tfile.name, transcript, True
+            upload_resp = requests.post(
+                f"{QWEN3_TTS_HOST}/gradio_api/upload",
+                files={"files": (f"ref{ext}", raw_bytes, mime)},
+                headers=_hf_auth_headers(),
+                timeout=20,
+            )
+            if upload_resp.ok:
+                uploaded = upload_resp.json()
+                if isinstance(uploaded, list) and uploaded and isinstance(uploaded[0], str):
+                    server_path = uploaded[0]
+                    return {
+                        "path": server_path,
+                        "url": f"{QWEN3_TTS_HOST}/gradio_api/file={server_path}",
+                        "meta": {"_type": "gradio.FileData"},
+                    }, transcript
+            logging.warning(
+                "Qwen3-TTS upload failed (%s), falling back to Danila reference",
+                upload_resp.status_code,
+            )
         except Exception as exc:
-            logging.warning("Не удалось подготовить временный ref файл из base64: %s", exc)
+            logging.warning("Не удалось подготовить/загрузить ref для Qwen3-TTS: %s", exc)
 
-    if local_danila_ogg.exists():
-        transcript = ""
-        if local_danila_txt.exists():
-            try:
-                transcript = local_danila_txt.read_text(encoding="utf-8").strip()
-            except Exception:
-                pass
-        return str(local_danila_ogg.resolve()), transcript, False
-
-    return None, "", False
+    return {
+        "path": QWEN3_DEFAULT_REF_URL,
+        "url": QWEN3_DEFAULT_REF_URL,
+        "meta": {"_type": "gradio.FileData"},
+    }, transcript
 
 
-def _f5_russian_tts(text: str, ref_b64: str = "", ref_mime: str = "audio/ogg",
-                    ref_transcript: str | None = None, timeout: int = 90) -> bytes | None:
-    """
-    Синтезирует речь через hugging-apps/f5-tts-russian-emotional (Gradio Client).
-    Возвращает байты сгенерированного аудио (.wav).
-    """
-    client = _get_f5_client()
-    if client is None:
-        logging.warning("F5-TTS client недоступен")
+def _download_gradio_audio(audio_url: str, auth_headers: dict[str, str], timeout: int = 60) -> bytes | None:
+    """Скачивает сгенерированный аудиофайл с Gradio Space (с Range-fallback при обрыве потока)."""
+    try:
+        resp = requests.get(audio_url, headers=auth_headers, timeout=(15, min(timeout, 35)))
+        resp.raise_for_status()
+        if resp.content:
+            return resp.content
+    except Exception as direct_err:
+        logging.warning("Direct audio download failed (%s), retrying with Range chunks", direct_err)
+
+    try:
+        session = requests.Session()
+        head = session.head(audio_url, headers=auth_headers, timeout=15)
+        total = int(head.headers.get("content-length", 0))
+        if total <= 0:
+            return None
+        buf = bytearray()
+        pos = 0
+        chunk_size = 7000
+        while pos < total:
+            end = min(pos + chunk_size - 1, total - 1)
+            chunk_headers = dict(auth_headers)
+            chunk_headers["Range"] = f"bytes={pos}-{end}"
+            cr = session.get(audio_url, headers=chunk_headers, timeout=15)
+            if cr.status_code not in (200, 206):
+                logging.warning("Range chunk download failed: HTTP %s", cr.status_code)
+                return None
+            if not cr.content:
+                break
+            buf.extend(cr.content)
+            pos += len(cr.content)
+            if cr.status_code == 200:
+                break
+        return bytes(buf) if len(buf) == total else None
+    except Exception as range_err:
+        logging.warning("Chunked audio download failed: %s", range_err)
         return None
 
-    ref_audio_path, ref_text, is_temp = _prepare_reference_for_f5(ref_b64, ref_mime, ref_transcript)
-    if not ref_audio_path:
-        logging.warning("F5-TTS: нет эталонного аудио (voices/danila.ogg не найден и ref_b64 пуст)")
+
+def _qwen3_tts(
+    text: str,
+    ref_b64: str = "",
+    ref_mime: str = "audio/ogg",
+    ref_transcript: str | None = None,
+    timeout: int = 120,
+) -> bytes | None:
+    """Синтезирует русскую речь через бесплатный Hugging Face Space Qwen/Qwen3-TTS."""
+    clean_text = _normalize_text_for_tts(text)
+    if not clean_text:
         return None
+
+    ref_file, ref_text = _prepare_reference_for_qwen3(ref_b64, ref_mime, ref_transcript)
+    auth_headers = _hf_auth_headers()
+    post_headers = {"Content-Type": "application/json", **auth_headers}
+    payload = {
+        "data": [ref_file, ref_text, clean_text, "Russian", False, "1.7B"],
+    }
 
     try:
         _throttle_tts()
-        clean_text = _normalize_text_for_f5(text)
-        if not clean_text:
+        logging.info("Qwen3-TTS синтез (%d симв.): '%s'", len(clean_text), clean_text[:60])
+        post_resp = requests.post(
+            f"{QWEN3_TTS_HOST}/gradio_api/call/generate_voice_clone",
+            json=payload,
+            headers=post_headers,
+            timeout=25,
+        )
+        post_resp.raise_for_status()
+        event_id = post_resp.json().get("event_id")
+        if not event_id:
+            logging.error("Qwen3-TTS не вернул event_id: %s", post_resp.text[:200])
             return None
 
-        logging.info("F5-TTS синтез (%d симв.): '%s'", len(clean_text), clean_text[:60])
-        # predict(ref_audio, ref_text, gen_text, speed=1.0, nfe_steps=32, api_name='/generate') -> (generated_speech_path, status)
-        res = client.predict(
-            handle_file(ref_audio_path),
-            ref_text,
-            clean_text,
-            1.0,
-            32,
-            api_name="/generate"
-        )
-        if isinstance(res, (list, tuple)) and len(res) > 0:
-            result_path = res[0]
-            if result_path and Path(result_path).exists():
-                wav_bytes = Path(result_path).read_bytes()
-                logging.info("F5-TTS успешно синтезировал %d байт аудио", len(wav_bytes))
-                return wav_bytes
-            else:
-                logging.error("F5-TTS вернул пустой путь к аудио: %s", res)
-        else:
-            logging.error("F5-TTS неожиданный ответ: %s", res)
+        sse_url = f"{QWEN3_TTS_HOST}/gradio_api/call/generate_voice_clone/{event_id}"
+        result_data = None
+        with requests.get(sse_url, headers=auth_headers, stream=True, timeout=timeout) as sse_resp:
+            sse_resp.raise_for_status()
+            current_event = None
+            for raw_line in sse_resp.iter_lines(decode_unicode=True):
+                if raw_line is None:
+                    continue
+                line = raw_line.strip()
+                if not line:
+                    continue
+                if line.startswith("event:"):
+                    current_event = line[6:].strip()
+                elif line.startswith("data:"):
+                    payload_str = line[5:].strip()
+                    if current_event == "complete":
+                        result_data = json.loads(payload_str)
+                        break
+                    if current_event == "error":
+                        logging.error("Qwen3-TTS SSE error: %s", payload_str)
+                        return None
+
+        if not result_data:
+            logging.error("Qwen3-TTS SSE stream ended without result")
+            return None
+
+        item = result_data[0] if isinstance(result_data, list) else result_data
+        audio_url = None
+        if isinstance(item, dict):
+            audio_url = item.get("url")
+            if not audio_url and item.get("path"):
+                p = item["path"]
+                audio_url = p if p.startswith("http") else f"{QWEN3_TTS_HOST}/gradio_api/file={p}"
+        elif isinstance(item, str):
+            audio_url = item if item.startswith("http") else f"{QWEN3_TTS_HOST}/gradio_api/file={item}"
+
+        if not audio_url:
+            logging.error("Qwen3-TTS не вернул URL аудио: %s", result_data)
+            return None
+
+        wav_bytes = _download_gradio_audio(audio_url, auth_headers, timeout=min(timeout, 60))
+        if wav_bytes:
+            logging.info("Qwen3-TTS успешно синтезировал %d байт аудио", len(wav_bytes))
+            return wav_bytes
+        logging.error("Qwen3-TTS: не удалось скачать аудио с %s", audio_url)
         return None
     except Exception as exc:
-        logging.exception("F5-TTS запрос завершился ошибкой: %s", exc)
+        logging.exception("Qwen3-TTS запрос завершился ошибкой: %s", exc)
         return None
-    finally:
-        if is_temp and ref_audio_path:
-            try:
-                Path(ref_audio_path).unlink(missing_ok=True)
-            except Exception:
-                pass
 
 
-def _normalize_text_for_f5(text: str) -> str:
+_MOOD_HINT_KEYWORDS = {
+    "angry": (
+        "злой", "злая", "злост", "агрес", "бешен", "ярост", "раздраж",
+        "гнев", "конфликт", "груб", "хам", "руган", "бесит", "ненавист",
+    ),
+    "excited": (
+        "дискотек", "party", "драйв", "энерг", "азарт", "паник", "шок",
+        "безум", "параной", "заговор", "тревог", "эпик", "восторг",
+    ),
+    "happy": (
+        "добр", "весел", "весёл", "радост", "смех", "кайф", "позитив",
+        "ласков", "мил", "дружелюб", "праздник", "улыб", "счаст",
+    ),
+    "sad": (
+        "груст", "печал", "тоск", "депрес", "уныл", "устал", "сонн",
+        "жалоб", "плак", "обид", "траур", "меланхол", "скуч",
+    ),
+}
+
+_TEXT_ANGRY_RE = re.compile(
+    r"\b(бесит|заткнись|достал[аи]?|чёрт|черт|бля\w*|сук\w*|пиздец\w*|нахуй|нахер|"
+    r"тупой|идиот|дебил|мразь|убью|сломаю|ненавижу|ярость|бешен\w*|тварь|какого хрена)\b",
+    re.IGNORECASE,
+)
+_TEXT_HAPPY_RE = re.compile(
+    r"\b(хаха\w*|ахах\w*|лол|кек|ура|кайф\w*|круто|класс\w*|отлично|люблю|братан|"
+    r"родной|спасибо|доброе|улыб\w*|обожаю|красавчик|молодец|здорово|весело|радуюсь)\b",
+    re.IGNORECASE,
+)
+_TEXT_SAD_RE = re.compile(
+    r"\b(грустно|печально|тоска|жаль|обидно|устал|тяжело|плохо|прощай|плачу|"
+    r"безысходн\w*|одинок\w*|депрес\w*|уныло|грустн\w*)\b",
+    re.IGNORECASE,
+)
+_TEXT_EXCITED_RE = re.compile(
+    r"\b(погнали|давай|огонь|жесть|вау|невероятно|срочно|тревога|шухер|офигеть|пипец)\b",
+    re.IGNORECASE,
+)
+
+
+def detect_mood(text: str, mood_hint: str | None = None) -> str:
     """
-    Нормализует русский текст перед отправкой в F5-TTS:
+    Определяет настроение реплики ('angry', 'happy', 'sad', 'excited', 'neutral').
+    Приоритет у явного mood_hint (например, из mood_override чата), далее эвристика по тексту.
+    """
+    hint = (mood_hint or "").strip().lower()
+    if hint:
+        for mood, keywords in _MOOD_HINT_KEYWORDS.items():
+            if any(kw in hint for kw in keywords):
+                return mood
+
+    body = (text or "").strip()
+    if not body:
+        return "neutral"
+
+    angry_hits = len(_TEXT_ANGRY_RE.findall(body))
+    happy_hits = len(_TEXT_HAPPY_RE.findall(body))
+    sad_hits = len(_TEXT_SAD_RE.findall(body))
+    excited_hits = len(_TEXT_EXCITED_RE.findall(body))
+
+    caps_words = re.findall(r"\b[А-ЯЁ]{3,}\b", body)
+    excl_count = body.count("!")
+
+    if angry_hits > 0 or (len(caps_words) >= 2 and excl_count >= 1):
+        return "angry"
+    if sad_hits > 0:
+        return "sad"
+    if happy_hits > 0:
+        return "happy"
+    if excited_hits > 0 or excl_count >= 2:
+        return "excited"
+    return "neutral"
+
+
+_MOOD_PROSODY_PRESETS: dict[str, tuple[float, float, str]] = {
+    "angry": (0.94, 1.07, ",equalizer=f=180:t=q:w=1.2:g=3"),
+    "happy": (1.04, 1.03, ",equalizer=f=3000:t=q:w=1.5:g=2"),
+    "sad": (0.93, 0.91, ",lowpass=f=5500"),
+    "excited": (1.06, 1.10, ",equalizer=f=2500:t=q:w=1.4:g=2.5"),
+}
+
+
+def _apply_mood_prosody(audio_bytes: bytes, mood: str, timeout: int = 30) -> bytes:
+    """
+    Мягко меняет интонацию/высоту/темп и тембр аудио под настроение через ffmpeg.
+    При mood='neutral' или отсутствии ffmpeg возвращает исходные байты без ошибки.
+    """
+    if not audio_bytes or mood not in _MOOD_PROSODY_PRESETS:
+        return audio_bytes
+
+    pitch, speed, eq_filter = _MOOD_PROSODY_PRESETS[mood]
+    atempo = max(0.5, min(2.0, speed / pitch))
+
+    sample_rate = 24000
+    if audio_bytes.startswith(b"RIFF"):
+        try:
+            with wave.open(io.BytesIO(audio_bytes), "rb") as w:
+                sr = w.getframerate()
+                if 8000 <= sr <= 96000:
+                    sample_rate = sr
+        except Exception:
+            pass
+
+    af = f"asetrate={int(round(sample_rate * pitch))},aresample={sample_rate},atempo={atempo:.4f}{eq_filter}"
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "in.wav"
+            dst = Path(tmp) / "out.wav"
+            src.write_bytes(audio_bytes)
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", str(src), "-af", af, "-f", "wav", str(dst)],
+                check=True,
+                timeout=timeout,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            processed = dst.read_bytes()
+            if processed.startswith(b"RIFF") and len(processed) > 44:
+                logging.info("Applied mood prosody '%s' (%d -> %d bytes)", mood, len(audio_bytes), len(processed))
+                return processed
+    except FileNotFoundError:
+        logging.debug("ffmpeg not found, skipping mood prosody '%s'", mood)
+    except Exception as exc:
+        logging.warning("Mood prosody '%s' failed, keeping original audio: %s", mood, exc)
+
+    return audio_bytes
+
+
+def _normalize_text_for_tts(text: str) -> str:
+    """
+    Нормализует русский текст перед отправкой в TTS:
     - очищает markdown, теги, действия
     - нормализует пробелы, раскрывает частые сокращения
     - оставляет естественный русский текст без искусственных ударений
@@ -646,6 +709,9 @@ def _normalize_text_for_f5(text: str) -> str:
     return text
 
 
+_normalize_text_for_f5 = _normalize_text_for_tts
+
+
 def _clean_speech_text(text: str) -> str:
     """Очищает текст от markdown, ссылок и тегов для стабильного синтеза TTS."""
     if not text:
@@ -669,17 +735,23 @@ def _clean_speech_text(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def synthesize_speech(text: str, ref_b64: str = "", ref_mime: str = "audio/ogg",
-                      ref_transcript: str | None = None, reference_id: str | None = None,
-                      timeout: int = 90) -> bytes | None:
+def synthesize_speech(
+    text: str,
+    ref_b64: str = "",
+    ref_mime: str = "audio/ogg",
+    ref_transcript: str | None = None,
+    reference_id: str | None = None,
+    timeout: int = 120,
+    mood: str | None = None,
+) -> bytes | None:
     """
-    Озвучивает текст голосом.
-    Основной движок: бесплатный f5-tts-russian-emotional (Hugging Face Gradio).
-    Резервные движки: Fish Audio и OpenRouter.
+    Озвучивает текст голосом через единственную модель Qwen/Qwen3-TTS
+    с автоматической подстройкой интонации под настроение (mood).
     Если текст длинный, разбивает его на смысловые предложения/куски,
     озвучивает каждый кусок и склеивает аудиопоток.
     """
-    text = _normalize_text_for_f5(text)
+    resolved_mood = detect_mood(text, mood)
+    text = _normalize_text_for_tts(text)
     if not text:
         logging.error("TTS unavailable: empty text after cleaning")
         return None
@@ -704,21 +776,24 @@ def synthesize_speech(text: str, ref_b64: str = "", ref_mime: str = "audio/ogg",
         audio_parts.append(audio_chunk)
 
     if not audio_parts:
-        logging.error("TTS failed across all chunks and configured providers")
+        logging.error("Qwen3-TTS failed across all chunks")
         return None
 
-    if len(audio_parts) == 1:
-        return audio_parts[0]
-
-    return _stitch_audio_streams(audio_parts)
+    stitched = audio_parts[0] if len(audio_parts) == 1 else _stitch_audio_streams(audio_parts)
+    return _apply_mood_prosody(stitched, resolved_mood, timeout=min(timeout, 30))
 
 
-def _synthesize_single_chunk(text: str, ref_b64: str = "", ref_mime: str = "audio/ogg",
-                             ref_transcript: str | None = None, reference_id: str | None = None,
-                             timeout: int = 90) -> bytes | None:
-    # 1. Основной бесплатный движок: F5-TTS Russian Emotional
+def _synthesize_single_chunk(
+    text: str,
+    ref_b64: str = "",
+    ref_mime: str = "audio/ogg",
+    ref_transcript: str | None = None,
+    reference_id: str | None = None,
+    timeout: int = 120,
+) -> bytes | None:
+    """Синтез одного фрагмента исключительно через Qwen/Qwen3-TTS."""
     try:
-        audio = _f5_russian_tts(
+        audio = _qwen3_tts(
             text=text,
             ref_b64=ref_b64,
             ref_mime=ref_mime,
@@ -727,40 +802,7 @@ def _synthesize_single_chunk(text: str, ref_b64: str = "", ref_mime: str = "audi
         )
         if audio:
             return audio
-        logging.warning("F5-TTS Russian Emotional did not produce audio, attempting fallback")
-    except Exception as f5_err:
-        logging.warning("F5-TTS execution error: %s, attempting fallback", f5_err)
-
-    # 2. Резервный вызов Fish Audio (если настроен ключ)
-    if FISH_AUDIO_API_KEY:
-        try:
-            audio = _fish_audio_tts(
-                text=text,
-                ref_b64=ref_b64,
-                ref_mime=ref_mime,
-                ref_transcript=ref_transcript,
-                reference_id=reference_id,
-                timeout=timeout,
-            )
-            if audio:
-                return audio
-            logging.warning("Fallback Fish Audio TTS did not produce audio")
-        except Exception as fish_err:
-            logging.warning("Fish Audio error: %s", fish_err)
-
-    # 3. Резервный вызов OpenRouter (если настроен ключ)
-    if OPENROUTER_API_KEY:
-        try:
-            audio = _openrouter_tts(
-                text=text,
-                ref_b64=ref_b64,
-                ref_mime=ref_mime,
-                ref_transcript=ref_transcript,
-                timeout=timeout,
-            )
-            if audio:
-                return audio
-        except Exception as or_err:
-            logging.warning("OpenRouter TTS error: %s", or_err)
-
+        logging.warning("Qwen3-TTS did not produce audio")
+    except Exception as qwen_err:
+        logging.warning("Qwen3-TTS execution error: %s", qwen_err)
     return None

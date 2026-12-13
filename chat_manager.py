@@ -1164,8 +1164,20 @@ def _maybe_send_voice(cid, plain: str, reply_to=None) -> bool:
             bot.send_chat_action(cid, 'record_voice')
         except Exception:
             pass
-        audio = synthesize_speech(text, ref.get('audio_b64'), ref.get('mime', 'audio/ogg'),
-                                  ref.get('transcript'))
+        mood_hint = None
+        try:
+            mood_override = inventory_store.get_chat_mood_override(cid)
+            if mood_override and mood_override.get("mood"):
+                mood_hint = mood_override["mood"]
+        except Exception:
+            pass
+        audio = synthesize_speech(
+            text,
+            ref.get('audio_b64'),
+            ref.get('mime', 'audio/ogg'),
+            ref.get('transcript'),
+            mood=mood_hint,
+        )
         if audio:
             logging.info("Sending Telegram voice message: %d bytes", len(audio))
             ext = 'wav' if audio.startswith(b'RIFF') else 'ogg'
