@@ -1842,6 +1842,11 @@
       }
     } catch (error) { toast(error.message); }
   });
+  $("#editor")?.addEventListener("click", (event) => {
+    if (event.target.closest("[data-close-editor]")) {
+      $("#editor").close();
+    }
+  });
   $("#archetype-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const title = ($("#name-input")?.value || "").trim();
@@ -1860,9 +1865,11 @@
           action,
           user_id: state.userId || 0,
           user_name: state.userName || "",
+          chat_id: state.chatId || state.chatTarget?.chat_id || null,
+          activate: true,
         }),
       });
-      $("#editor").close(); event.target.reset(); await load(); toast("Архетип сохранён и доступен всем!");
+      $("#editor").close(); event.target.reset(); await load(); toast("Архетип создан и активирован в чате!");
     } catch (error) { toast(error.message); }
   });
 

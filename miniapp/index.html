@@ -377,12 +377,12 @@
   </main>
 
   <dialog id="editor">
-    <form method="dialog" id="archetype-form">
-      <div class="dialog-heading"><div><p class="eyebrow">ПРЕДЛОЖИТЬ СВОЙ АРХЕТИП</p><h2>Новый архетип</h2></div><button class="icon-button" value="cancel" aria-label="Закрыть">×</button></div>
+    <form id="archetype-form">
+      <div class="dialog-heading"><div><p class="eyebrow">ПРЕДЛОЖИТЬ СВОЙ АРХЕТИП</p><h2>Новый архетип</h2></div><button class="icon-button" type="button" data-close-editor aria-label="Закрыть">×</button></div>
       <label>Название<input id="name-input" maxlength="80" required placeholder="Например, Мастер гаражного тюнинга"></label>
       <label>Описание характера<textarea id="desc-input" maxlength="4000" rows="5" required placeholder="Опишите характер персонажа, манеру речи, привычки и предысторию..."></textarea></label>
       <label>Первое действие (*действие*)<input id="action-input" maxlength="500" placeholder="Например, *с грохотом роняет гаечный ключ на 19 в смотровую яму*"></label>
-      <div class="dialog-actions"><button class="secondary-button" value="cancel">Отмена</button><button class="primary-button" id="save-archetype" type="submit">Сохранить</button></div>
+      <div class="dialog-actions"><button class="secondary-button" type="button" data-close-editor>Отмена</button><button class="primary-button" id="save-archetype" type="submit">Сохранить и выбрать</button></div>
     </form>
   </dialog>
   <dialog id="use-item-dialog">

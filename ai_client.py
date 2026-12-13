@@ -7,6 +7,7 @@ import requests
 import config
 from config import (
     XKIRO_API_KEY, TEXT_MODELS, VISION_MODELS, MAX_RESPONSE_TOKENS,
+    OPENROUTER_API_KEY, OPENROUTER_VISION_MODELS, NORDROUTER_API_KEY, STT_API_URL, STT_MODEL,
     RE_RUSSIAN, RE_ENGLISH, RE_META_LINE, RE_PROMPT_LEAK, RE_HTML_TAG,
     RE_CLEAN_WORD, RE_VOWELS, RE_THINK_TAG, RE_THOUGHT_TAG, RE_THINK_BLOCK,
     RE_PREFIX_LABEL, RE_SPEAKER, RE_ITALICS, RE_RUSSIAN_WORD,
@@ -14,6 +15,7 @@ from config import (
 )
 
 XKIRO_ENDPOINT = "https://api.xkiro.com/v1/chat/completions"
+OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
 RE_LEADING_ACTION = re.compile(r'^\*([^*]+)\*\s*')
 MAX_CHAR_LIMIT = 1000
 _tls = threading.local()  # truncated: ответ оборван по max_tokens
@@ -78,6 +80,74 @@ def _is_cot_or_leak(text: str) -> bool:
     return False
 
 
+def _call_backup_vision(payload, params, timeout, traces, filter_leak, logger):
+    """Резервный мультимодальный вызов через NordRouter / OpenRouter, если XKIRO vision не ответил."""
+    providers = []
+    if NORDROUTER_API_KEY and STT_API_URL and STT_MODEL:
+        providers.append(("nordrouter", STT_API_URL, NORDROUTER_API_KEY, [STT_MODEL]))
+    if OPENROUTER_API_KEY and OPENROUTER_VISION_MODELS:
+        providers.append(("openrouter", OPENROUTER_ENDPOINT, OPENROUTER_API_KEY, OPENROUTER_VISION_MODELS))
+
+    for provider_name, url, api_key, backup_models in providers:
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        for model in backup_models:
+            tag = f"{provider_name}/{model}"
+            try:
+                res = requests.post(
+                    url,
+                    headers=headers,
+                    json={"model": model, "messages": payload, **params},
+                    timeout=timeout,
+                )
+                if res.status_code != 200:
+                    err_msg = f"{tag}: HTTP {res.status_code} — {_xkiro_err(res)}"
+                    traces.append(err_msg)
+                    logger.warning(f"[VISION BACKUP] {err_msg}")
+                    continue
+                data = res.json()
+                if data.get("error"):
+                    err_msg = f"{tag}: API error — {data['error']}"
+                    traces.append(err_msg)
+                    logger.warning(f"[VISION BACKUP] {err_msg}")
+                    continue
+                choices = data.get("choices") or []
+                if not choices:
+                    err_msg = f"{tag}: пустой choices"
+                    traces.append(err_msg)
+                    logger.warning(f"[VISION BACKUP] {err_msg}")
+                    continue
+                msg = choices[0].get("message") or {}
+                content = msg.get("content")
+                if isinstance(content, list):
+                    text = " ".join(
+                        p.get("text", "") for p in content if isinstance(p, dict)
+                    ).strip()
+                else:
+                    text = (content or "").strip()
+                if not text:
+                    err_msg = f"{tag}: пустой content (finish={choices[0].get('finish_reason')})"
+                    traces.append(err_msg)
+                    logger.warning(f"[VISION BACKUP] {err_msg}")
+                    continue
+                if filter_leak and _is_cot_or_leak(text):
+                    err_msg = f"{tag}: отсеян как CoT/утечка: {text[:120]!r}"
+                    traces.append(err_msg)
+                    logger.warning(f"[VISION BACKUP] {err_msg}")
+                    continue
+                _tls.truncated = (choices[0].get("finish_reason") == "length")
+                _set_ai_trace(traces + [f"{tag}: ок, {len(text)} символов"])
+                return text
+            except Exception as e:
+                err_msg = f"{tag}: {type(e).__name__}: {e}"
+                traces.append(err_msg)
+                logger.warning(f"[VISION BACKUP] {err_msg}")
+                continue
+    return None
+
+
 def get_ai_response(system_prompt, messages=None, max_tokens=MAX_RESPONSE_TOKENS,
                     is_vision=False, filter_leak=True):
     _tls.truncated = False
@@ -98,7 +168,6 @@ def get_ai_response(system_prompt, messages=None, max_tokens=MAX_RESPONSE_TOKENS
         "repetition_penalty": 1.2,
         "stop": [
             "\nUser", "\nПользователь", "User:", "\n\n\n",
-            "Кстати,", "Так вот,", "Между прочим,",
             "Okay,", "The user", "I need to",
             "Как ИИ", "As an AI", "Я языковая модель",
             "Thinking:", "Process:", "Analyze:",
@@ -186,21 +255,43 @@ def get_ai_response(system_prompt, messages=None, max_tokens=MAX_RESPONSE_TOKENS
             continue
 
     if is_vision and messages:
-        logger.info("[VISION API] All vision models failed. Falling back to text-only mode.")
+        logger.warning("[VISION API] All primary XKIRO vision models failed. Trying backup vision providers.")
+        backup_text = _call_backup_vision(payload, params, timeout, traces, filter_leak, logger)
+        if backup_text:
+            return backup_text
+
+        logger.warning("[VISION API] All vision providers failed. Falling back to text-only mode.")
         fallback = []
         for m in messages:
             content = m["content"]
             if isinstance(content, list):
                 text_only = " ".join(
-                    item["text"] for item in content if item.get("type") == "text"
-                )
+                    item.get("text", "") for item in content if isinstance(item, dict) and item.get("type") == "text"
+                ).strip()
+                if text_only:
+                    hint = (
+                        f"{text_only}\n"
+                        "[Отреагируй коротко и естественно в образе по контексту разговора, "
+                        "не упоминай технические проблемы и не говори, что у тебя нет глаз.]"
+                    )
+                else:
+                    hint = (
+                        "Пользователь показал что-то интересное. Отреагируй коротко и естественно в образе, "
+                        "не упоминай технические проблемы и не говори, что у тебя нет глаз."
+                    )
                 fallback.append({
                     "role": m["role"],
-                    "content": text_only + " (Картинка не загрузилась, ответь просто на текст)",
+                    "content": hint,
                 })
             else:
                 fallback.append(m)
-        return get_ai_response(system_prompt, fallback, max_tokens, is_vision=False, filter_leak=filter_leak)
+        fallback_reply = get_ai_response(
+            system_prompt, fallback, max_tokens, is_vision=False, filter_leak=filter_leak
+        )
+        # Сохраняем причины отказа vision-моделей в LAST_AI_TRACE, чтобы /err их показывал
+        traces.append("[vision-fallback] текстовый фолбэк " + ("ок" if fallback_reply else "не ответил"))
+        _set_ai_trace(traces)
+        return fallback_reply
 
     _set_ai_trace(traces or ["ни одна модель не ответила"])
     return None

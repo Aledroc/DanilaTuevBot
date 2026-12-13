@@ -79,11 +79,16 @@ TEXT_MODELS = [
 ]
 
 VISION_MODELS = [
-    "mistralai/mistral-large-2512",
+    "cohere/command-a-vision",
+    "qwen/qwen3-vl-plus:free",
     "sensenova/sensenova-6.8-flash-lite",
-    "mistralai/ministral-14b",
-    "mistralai/mistral-small-2603",
-    "cohere/command-a",
+    "qwen/qwen3-omni-flash:free",
+    "qwen/qwen3.5-omni-plus:free",
+]
+
+OPENROUTER_VISION_MODELS = [
+    "google/gemini-2.0-flash-001",
+    "qwen/qwen2.5-vl-72b-instruct:free",
 ]
 
 DEFAULT_GOAL = (

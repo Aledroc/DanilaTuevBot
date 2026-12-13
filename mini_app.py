@@ -516,8 +516,9 @@ class Handler(BaseHTTPRequestHandler):
                         import chat_manager as cm
                         sync_info = cm.sync_archetype_to_chat(
                             chat_id=target_chat_id,
-                            archetype_title=result.get("name", ""),
-                            desc=result.get("prompt", ""),
+                            archetype_title=result.get("name") or result.get("title", ""),
+                            desc=result.get("prompt") or result.get("desc", ""),
+                            archetype_key=result.get("key") or str(data.get("key", "") or ""),
                         )
                     except Exception as sync_err:
                         print(f"Mini App archetype sync warning for chat {target_chat_id}: {sync_err}", flush=True)
@@ -611,6 +612,36 @@ class Handler(BaseHTTPRequestHandler):
                     desc=desc,
                     action=action,
                 )
+                if data.get("activate", True) and result.get("key"):
+                    try:
+                        inventory.select_user_archetype(u_id, result["key"])
+                        result["selected"] = True
+                    except Exception as sel_err:
+                        print(f"Mini App custom archetype auto-select warning: {sel_err}", flush=True)
+                    target_chat_id = data.get("chat_id")
+                    if not target_chat_id:
+                        last_group = inventory.get_last_group_chat(u_id)
+                        if last_group and last_group.get("chat_id"):
+                            target_chat_id = last_group["chat_id"]
+                        else:
+                            target_chat_id = u_id
+                    try:
+                        target_chat_id = int(target_chat_id)
+                    except (ValueError, TypeError):
+                        target_chat_id = None
+                    sync_info = None
+                    if target_chat_id:
+                        try:
+                            import chat_manager as cm
+                            sync_info = cm.sync_archetype_to_chat(
+                                chat_id=target_chat_id,
+                                archetype_title=result.get("title") or result.get("name", ""),
+                                desc=result.get("prompt") or result.get("desc", ""),
+                                archetype_key=result.get("key", ""),
+                            )
+                        except Exception as sync_err:
+                            print(f"Mini App custom archetype sync warning for chat {target_chat_id}: {sync_err}", flush=True)
+                    result["sync"] = sync_info
             elif route == "/api/achievements/claim":
                 ach_id = str(data.get("achievement_id") or data.get("id") or "").strip()
                 if not ach_id:

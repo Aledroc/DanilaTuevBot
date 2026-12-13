@@ -1287,11 +1287,26 @@ def select_user_archetype(user_id: int, key: str) -> dict:
         raise ValueError("Архетип не найден")
     now_ts = int(time.time())
     with _connect() as conn:
-        conn.execute(
-            "INSERT INTO user_preferences (user_id, selected_archetype, updated_at) VALUES (?, ?, ?) "
-            "ON CONFLICT(user_id) DO UPDATE SET selected_archetype = excluded.selected_archetype, updated_at = excluded.updated_at",
-            (int(user_id), str(key), now_ts),
-        )
+        try:
+            conn.execute(
+                "INSERT INTO user_preferences (user_id, selected_archetype, updated_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(user_id) DO UPDATE SET selected_archetype = excluded.selected_archetype, updated_at = excluded.updated_at",
+                (int(user_id), str(key), now_ts),
+            )
+        except Exception:
+            try:
+                conn.execute("ALTER TABLE user_preferences ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0")
+                conn.execute(
+                    "INSERT INTO user_preferences (user_id, selected_archetype, updated_at) VALUES (?, ?, ?) "
+                    "ON CONFLICT(user_id) DO UPDATE SET selected_archetype = excluded.selected_archetype, updated_at = excluded.updated_at",
+                    (int(user_id), str(key), now_ts),
+                )
+            except Exception:
+                conn.execute(
+                    "INSERT INTO user_preferences (user_id, selected_archetype) VALUES (?, ?) "
+                    "ON CONFLICT(user_id) DO UPDATE SET selected_archetype = excluded.selected_archetype",
+                    (int(user_id), str(key)),
+                )
     try:
         record_archetype_use(user_id, key)
     except Exception:
@@ -1357,6 +1372,19 @@ def save_active_chat_archetype(chat_id: int, archetype_key: str, archetype_name:
         with _connect() as conn:
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS chat_active_archetype (
+                    chat_id BIGINT PRIMARY KEY,
+                    archetype_key VARCHAR(255) NOT NULL DEFAULT '',
+                    archetype_name VARCHAR(255) NOT NULL DEFAULT '',
+                    prompt TEXT NOT NULL,
+                    full_name VARCHAR(255) NOT NULL DEFAULT '',
+                    assigned_date VARCHAR(32) NOT NULL DEFAULT '',
+                    updated_at BIGINT NOT NULL DEFAULT 0
+                )
+                """
+            )
+            conn.execute(
+                """
                 INSERT INTO chat_active_archetype (chat_id, archetype_key, archetype_name, prompt, full_name, assigned_date, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chat_id) DO UPDATE SET
@@ -1370,7 +1398,8 @@ def save_active_chat_archetype(chat_id: int, archetype_key: str, archetype_name:
                 (int(chat_id), str(archetype_key or ''), str(archetype_name or ''), str(prompt or ''), str(full_name or ''), str(assigned_date or ''), now_ts),
             )
     except Exception as e:
-        logger.warning(f"[save_active_chat_archetype] failed: {e}")
+        import logging
+        logging.warning("[save_active_chat_archetype] failed: %s", e)
 
 
 def get_active_chat_archetype(chat_id: int) -> dict | None:
@@ -1394,7 +1423,8 @@ def get_active_chat_archetype(chat_id: int) -> dict | None:
                     "updated_at": row[5],
                 }
     except Exception as e:
-        logger.warning(f"[get_active_chat_archetype] failed: {e}")
+        import logging
+        logging.warning("[get_active_chat_archetype] failed: %s", e)
     return None
 
 
@@ -1878,96 +1908,6 @@ def get_latest_recaps(chat_id: int, limit: int = 5) -> list[dict]:
         return []
 
 
-def record_game_score(game_id: str, user_id: int, user_name: str, score: int, chat_id: int | None = None) -> dict:
-    """Сохраняет счёт игры и возвращает лучший результат пользователя и ранг."""
-    now = int(time.time())
-    game_id = str(game_id).strip()[:32]
-    user_name = str(user_name).strip()[:64] or f"Игрок {user_id}"
-    score = int(score)
-    
-    with _connect() as conn:
-        conn.execute(
-            """
-            INSERT INTO game_scores (game_id, user_id, user_name, score, chat_id, played_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (game_id, int(user_id), user_name, score, int(chat_id) if chat_id else None, now),
-        )
-        # Получаем максимальный рекорд пользователя
-        best_row = conn.execute(
-            """
-            SELECT MAX(score) FROM game_scores
-            WHERE game_id = ? AND user_id = ?
-            """,
-            (game_id, int(user_id)),
-        ).fetchone()
-        personal_best = best_row[0] if best_row and best_row[0] is not None else score
-        
-    try:
-        check_user_achievements(int(user_id))
-    except Exception:
-        pass
-
-    return {
-        "game_id": game_id,
-        "score": score,
-        "personal_best": personal_best,
-        "is_new_record": score >= personal_best,
-    }
-
-
-def get_game_leaderboard(game_id: str, chat_id: int | None = None, limit: int = 10) -> list[dict]:
-    """Возвращает топ игроков по игре (по их лучшему рекорду)."""
-    game_id = str(game_id).strip()
-    limit = max(1, min(limit, 50))
-    try:
-        with _connect() as conn:
-            if chat_id:
-                # Если передан chat_id, фильтруем по чату (или берем общий лидерборд)
-                rows = conn.execute(
-                    """
-                    SELECT user_id, user_name, MAX(score) as high_score, MAX(played_at) as last_play
-                    FROM game_scores
-                    WHERE game_id = ? AND (chat_id = ? OR chat_id IS NULL)
-                    GROUP BY user_id
-                    ORDER BY high_score DESC
-                    LIMIT ?
-                    """,
-                    (game_id, int(chat_id), limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """
-                    SELECT user_id, user_name, MAX(score) as high_score, MAX(played_at) as last_play
-                    FROM game_scores
-                    WHERE game_id = ?
-                    GROUP BY user_id
-                    ORDER BY high_score DESC
-                    LIMIT ?
-                    """,
-                    (game_id, limit),
-                ).fetchall()
-                
-            return [
-                {
-                    "rank": idx + 1,
-                    "user_id": row[0],
-                    "user_name": row[1] or f"Игрок {row[0]}",
-                    "score": row[2],
-                    "played_at": row[3],
-                }
-                for idx, row in enumerate(rows)
-            ]
-    except Exception:
-        return []
-
-
-def get_all_games_leaderboards(chat_id: int | None = None) -> dict[str, list[dict]]:
-    """Возвращает лидерборды для всех основных соревновательных игр."""
-    games = ["timberjack", "game2048", "snake"]
-    return {g: get_game_leaderboard(g, chat_id=chat_id, limit=10) for g in games}
-
-
 def grant_user_title(chat_id: int, user_id: int, title: str, granted_by: str = "") -> None:
     """Назначает или обновляет звание/титул участника чата."""
     from datetime import date as _date
@@ -2094,15 +2034,31 @@ def get_hall_of_fame(chat_id: int) -> list[dict]:
         return []
 
 
+MAX_GAME_SCORE = 1_000_000
+
+
 def record_game_score(game_name: str, user_id: int, user_name: str, chat_id: int | None = None, score: int = 0) -> dict:
     """Сохраняет результат игры в общую таблицу game_scores и начисляет очки в Зал славы."""
     now = int(time.time())
     game_key = str(game_name or "mini_game").strip()[:32]
     user_name = str(user_name or "").strip()[:64] or f"Игрок {user_id}"
     score = int(score)
+    if score < 0:
+        raise ValueError("Счёт игры не может быть отрицательным")
+    if score > MAX_GAME_SCORE:
+        raise ValueError(f"Счёт игры превышает допустимый лимит ({MAX_GAME_SCORE})")
     cid = int(chat_id) if chat_id else None
     
     with _connect() as conn:
+        prev_row = conn.execute(
+            """
+            SELECT MAX(score) FROM game_scores
+            WHERE (game_id = ? OR game_name = ?) AND user_id = ?
+            """,
+            (game_key, game_key, int(user_id)),
+        ).fetchone()
+        prev_best = prev_row[0] if prev_row and prev_row[0] is not None else None
+
         conn.execute(
             """
             INSERT INTO game_scores (game_id, game_name, user_id, user_name, score, chat_id, played_at, created_at)
@@ -2110,14 +2066,8 @@ def record_game_score(game_name: str, user_id: int, user_name: str, chat_id: int
             """,
             (game_key, game_key, int(user_id), user_name, score, cid, now, now),
         )
-        best_row = conn.execute(
-            """
-            SELECT MAX(score) FROM game_scores
-            WHERE (game_id = ? OR game_name = ?) AND user_id = ?
-            """,
-            (game_key, game_key, int(user_id)),
-        ).fetchone()
-        personal_best = best_row[0] if best_row and best_row[0] is not None else score
+        personal_best = max(prev_best, score) if prev_best is not None else score
+        is_new_record = prev_best is None or score > prev_best
 
     # Автоматическое начисление в Зал славы (chat_stats), если игра привязана к чату
     if cid and user_id:
@@ -2130,6 +2080,7 @@ def record_game_score(game_name: str, user_id: int, user_name: str, chat_id: int
     # Начисление монет и турнирных очков за сыгранную игру
     coins_earned = 0
     tournament_pts = 0
+    tournament_best = score
     if user_id:
         try:
             # Рассчитываем награду: базовые 5 монет за участие + 1 монета за каждые 10 очков (макс 50 за игру)
@@ -2143,7 +2094,8 @@ def record_game_score(game_name: str, user_id: int, user_name: str, chat_id: int
                 score=score,
                 chat_id=cid,
             )
-            tournament_pts = t_res.get("best_score", score)
+            tournament_pts = t_res.get("total_points", 0)
+            tournament_best = t_res.get("best_score", score)
         except Exception:
             pass
 
@@ -2158,9 +2110,10 @@ def record_game_score(game_name: str, user_id: int, user_name: str, chat_id: int
         "game_name": game_key,
         "score": score,
         "personal_best": personal_best,
-        "is_new_record": score >= personal_best,
+        "is_new_record": is_new_record,
         "coins_earned": coins_earned,
         "tournament_points": tournament_pts,
+        "tournament_best_score": tournament_best,
     }
 
 
@@ -2382,6 +2335,8 @@ def add_coins(user_id: int, amount: int, reason: str = "") -> int:
     if not user_id:
         return 0
     amt = int(amount)
+    if amt <= 0:
+        return get_user_coins(user_id)
     now = int(time.time())
     try:
         with _connect() as conn:
@@ -2411,21 +2366,17 @@ def spend_coins(user_id: int, amount: int, reason: str = "") -> bool:
     now = int(time.time())
     try:
         with _connect() as conn:
-            row = conn.execute("SELECT coins FROM user_economy WHERE user_id = ?", (int(user_id),)).fetchone()
-            current = row[0] if row and row[0] is not None else 0
-            if current < amt:
-                return False
-            conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE user_economy
                 SET coins = coins - ?,
                     total_spent = COALESCE(total_spent, 0) + ?,
                     updated_at = ?
-                WHERE user_id = ?
+                WHERE user_id = ? AND coins >= ?
                 """,
-                (amt, amt, now, int(user_id)),
+                (amt, amt, now, int(user_id), amt),
             )
-            return True
+            return cur.rowcount > 0
     except Exception:
         return False
 
@@ -3227,6 +3178,26 @@ def _ensure_tournament_tables(conn) -> None:
         )
     except Exception:
         pass
+    try:
+        conn.execute("ALTER TABLE weekly_tournaments ADD COLUMN awarded INTEGER NOT NULL DEFAULT 0")
+    except Exception:
+        pass
+
+
+def _ensure_current_season_row(conn, season_id: str, week_num: int, start_d: str, end_d: str, now: int) -> None:
+    """Гарантирует наличие записи текущего сезона и деактивирует прошлые недели на текущем соединении."""
+    conn.execute(
+        """
+        INSERT INTO weekly_tournaments (season_id, week_number, start_date, end_date, active, created_at)
+        VALUES (?, ?, ?, ?, 1, ?)
+        ON CONFLICT(season_id) DO NOTHING
+        """,
+        (season_id, week_num, start_d, end_d, now),
+    )
+    conn.execute(
+        "UPDATE weekly_tournaments SET active = 0 WHERE season_id != ? AND end_date < ?",
+        (season_id, start_d),
+    )
 
 
 def _sync_user_total_tournament_score(conn, season_id: str, chat_id: int | None, user_id: int, user_name: str, now: int) -> int:
@@ -3253,17 +3224,36 @@ def _sync_user_total_tournament_score(conn, season_id: str, chat_id: int | None,
 
     total = int(row[0]) if row and row[0] is not None else 0
 
-    conn.execute(
-        """
-        INSERT INTO tournament_scores (season_id, chat_id, user_id, user_name, points, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(season_id, chat_id, user_id) DO UPDATE SET
-            points = excluded.points,
-            user_name = excluded.user_name,
-            updated_at = excluded.updated_at
-        """,
-        (season_id, cid, int(user_id), user_name, total, now),
-    )
+    if cid is not None:
+        conn.execute(
+            """
+            INSERT INTO tournament_scores (season_id, chat_id, user_id, user_name, points, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(season_id, chat_id, user_id) DO UPDATE SET
+                points = excluded.points,
+                user_name = excluded.user_name,
+                updated_at = excluded.updated_at
+            """,
+            (season_id, cid, int(user_id), user_name, total, now),
+        )
+    else:
+        existing = conn.execute(
+            "SELECT id FROM tournament_scores WHERE season_id = ? AND chat_id IS NULL AND user_id = ?",
+            (season_id, int(user_id)),
+        ).fetchone()
+        if existing:
+            conn.execute(
+                "UPDATE tournament_scores SET points = ?, user_name = ?, updated_at = ? WHERE id = ?",
+                (total, user_name, now, existing[0]),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO tournament_scores (season_id, chat_id, user_id, user_name, points, updated_at)
+                VALUES (?, NULL, ?, ?, ?, ?)
+                """,
+                (season_id, int(user_id), user_name, total, now),
+            )
     return total
 
 
@@ -3276,17 +3266,17 @@ def update_tournament_game_score(user_id: int, user_name: str, game_id: str, sco
     """
     if not user_id:
         return {"season_id": "", "best_score": 0, "total_points": 0}
-    season_id, _, _, _ = _get_current_season_meta()
+    season_id, week_num, start_d, end_d = _get_current_season_meta()
     now = int(time.time())
     u_name = str(user_name or "").strip()[:64] or f"Игрок {user_id}"
     cid = int(chat_id) if chat_id else None
     g_id = str(game_id or "").strip()[:32]
-    score_val = max(0, int(score))
+    score_val = max(0, min(int(score), MAX_GAME_SCORE))
 
     try:
         with _connect() as conn:
             _ensure_tournament_tables(conn)
-            get_current_tournament(chat_id)
+            _ensure_current_season_row(conn, season_id, week_num, start_d, end_d, now)
 
             if cid is not None:
                 cur_row = conn.execute(
@@ -3379,7 +3369,7 @@ def add_tournament_points(user_id: int, user_name: str, points: int, chat_id: in
     """Начисляет турнирные очки игроку в текущий сезон."""
     if not user_id or points <= 0:
         return {"season_id": "", "points": 0}
-    season_id, _, _, _ = _get_current_season_meta()
+    season_id, week_num, start_d, end_d = _get_current_season_meta()
     now = int(time.time())
     u_name = str(user_name or "").strip()[:64] or f"Игрок {user_id}"
     cid = int(chat_id) if chat_id else None
@@ -3388,24 +3378,41 @@ def add_tournament_points(user_id: int, user_name: str, points: int, chat_id: in
         with _connect() as conn:
             _ensure_tournament_tables(conn)
             # Гарантируем регистрацию сезона
-            get_current_tournament(chat_id)
-            conn.execute(
-                """
-                INSERT INTO tournament_scores (season_id, chat_id, user_id, user_name, points, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(season_id, chat_id, user_id) DO UPDATE SET
-                    points = tournament_scores.points + excluded.points,
-                    user_name = excluded.user_name,
-                    updated_at = excluded.updated_at
-                """,
-                (season_id, cid, int(user_id), u_name, int(points), now),
-            )
+            _ensure_current_season_row(conn, season_id, week_num, start_d, end_d, now)
             if cid is not None:
+                conn.execute(
+                    """
+                    INSERT INTO tournament_scores (season_id, chat_id, user_id, user_name, points, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(season_id, chat_id, user_id) DO UPDATE SET
+                        points = tournament_scores.points + excluded.points,
+                        user_name = excluded.user_name,
+                        updated_at = excluded.updated_at
+                    """,
+                    (season_id, cid, int(user_id), u_name, int(points), now),
+                )
                 row = conn.execute(
                     "SELECT points FROM tournament_scores WHERE season_id = ? AND user_id = ? AND chat_id = ?",
                     (season_id, int(user_id), cid),
                 ).fetchone()
             else:
+                existing = conn.execute(
+                    "SELECT id, points FROM tournament_scores WHERE season_id = ? AND chat_id IS NULL AND user_id = ?",
+                    (season_id, int(user_id)),
+                ).fetchone()
+                if existing:
+                    conn.execute(
+                        "UPDATE tournament_scores SET points = points + ?, user_name = ?, updated_at = ? WHERE id = ?",
+                        (int(points), u_name, now, existing[0]),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO tournament_scores (season_id, chat_id, user_id, user_name, points, updated_at)
+                        VALUES (?, NULL, ?, ?, ?, ?)
+                        """,
+                        (season_id, int(user_id), u_name, int(points), now),
+                    )
                 row = conn.execute(
                     "SELECT points FROM tournament_scores WHERE season_id = ? AND user_id = ? AND chat_id IS NULL",
                     (season_id, int(user_id)),
@@ -3457,7 +3464,7 @@ def get_tournament_leaderboard(season_id: str | None = None, chat_id: int | None
                 rows = conn.execute(t_query, (season_id, limit)).fetchall()
 
             # 2. Если в tournament_game_scores пока нет записей (например, турнир только начался),
-            # проверяем таблицу tournament_scores
+            # проверяем таблицу tournament_scores за этот же сезон
             if not rows:
                 if cid is not None:
                     query = """
@@ -3494,59 +3501,43 @@ def get_tournament_leaderboard(season_id: str | None = None, chat_id: int | None
                     "points": pts,
                 })
 
-            # 3. Если в текущем турнире еще никто не набрал очков,
-            # делаем фолбэк на сумму лучших рекордов игроков из game_scores (чтобы лидерборд никогда не пустовал)
-            if not result:
-                if cid is not None:
-                    fallback_query = """
-                        SELECT user_id, user_name, CAST(SUM(best_score) AS SIGNED) as total_pts
-                        FROM (
-                            SELECT user_id, MAX(user_name) as user_name, game_id, MAX(score) as best_score
-                            FROM game_scores
-                            WHERE (chat_id = ? OR chat_id IS NULL)
-                            GROUP BY user_id, game_id
-                        ) t
-                        GROUP BY user_id
-                        ORDER BY total_pts DESC
-                        LIMIT ?
-                    """
-                    fb_rows = conn.execute(fallback_query, (cid, limit)).fetchall()
-                else:
-                    fallback_query = """
-                        SELECT user_id, user_name, CAST(SUM(best_score) AS SIGNED) as total_pts
-                        FROM (
-                            SELECT user_id, MAX(user_name) as user_name, game_id, MAX(score) as best_score
-                            FROM game_scores
-                            GROUP BY user_id, game_id
-                        ) t
-                        GROUP BY user_id
-                        ORDER BY total_pts DESC
-                        LIMIT ?
-                    """
-                    fb_rows = conn.execute(fallback_query, (limit,)).fetchall()
-
-                for idx, r in enumerate(fb_rows):
-                    pts = int(r[2]) if r[2] is not None else 0
-                    if pts <= 0:
-                        continue
-                    badge = "🥇" if idx == 0 else ("🥈" if idx == 1 else ("🥉" if idx == 2 else f"#{idx+1}"))
-                    result.append({
-                        "rank": idx + 1,
-                        "badge": badge,
-                        "user_id": r[0],
-                        "user_name": r[1] or f"Игрок {r[0]}",
-                        "points": pts,
-                    })
-
             return result
     except Exception:
         return []
 
 
 def award_weekly_tournament_winners(season_id: str | None = None) -> list[dict]:
-    """Подводит итоги турнира: начисляет монеты и почетные титулы топ-3 призерам."""
+    """Подводит итоги турнира: начисляет монеты и почетные титулы топ-3 призерам.
+    Идемпотентна: повторный вызов для того же season_id награды не дублирует.
+    """
     if not season_id:
         season_id, _, _, _ = _get_current_season_meta()
+
+    now = int(time.time())
+    with _connect() as conn:
+        _ensure_tournament_tables(conn)
+        row = conn.execute(
+            "SELECT active, COALESCE(awarded, 0) FROM weekly_tournaments WHERE season_id = ?",
+            (season_id,),
+        ).fetchone()
+        if row and row[1]:
+            return []
+
+        if row:
+            cur = conn.execute(
+                "UPDATE weekly_tournaments SET active = 0, awarded = 1 WHERE season_id = ? AND COALESCE(awarded, 0) = 0",
+                (season_id,),
+            )
+            if cur.rowcount == 0:
+                return []
+        else:
+            conn.execute(
+                """
+                INSERT INTO weekly_tournaments (season_id, week_number, start_date, end_date, active, awarded, created_at)
+                VALUES (?, 0, '', '', 0, 1, ?)
+                """,
+                (season_id, now),
+            )
 
     winners = get_tournament_leaderboard(season_id=season_id, limit=3)
     awards = [
@@ -4220,23 +4211,26 @@ def claim_achievement_reward(user_id: int, achievement_id: str) -> dict:
                 (int(user_id), str(achievement_id)),
             ).fetchone()
 
-            if not row:
-                # Попробуем проверить, может оно выполнено прямо сейчас
-                check_user_achievements(int(user_id))
-                row = conn.execute(
-                    "SELECT claimed FROM user_achievements WHERE user_id = ? AND achievement_id = ?",
-                    (int(user_id), str(achievement_id)),
-                ).fetchone()
-                if not row:
-                    return {"success": False, "message": "Достижение еще не выполнено!"}
+        if not row:
+            # Попробуем проверить, может оно выполнено прямо сейчас (вне открытой транзакции)
+            check_user_achievements(int(user_id))
 
+        with _connect() as conn:
+            row = conn.execute(
+                "SELECT claimed FROM user_achievements WHERE user_id = ? AND achievement_id = ?",
+                (int(user_id), str(achievement_id)),
+            ).fetchone()
+            if not row:
+                return {"success": False, "message": "Достижение еще не выполнено!"}
             if row[0]:
                 return {"success": False, "message": "Награда за это достижение уже получена!"}
 
-            conn.execute(
-                "UPDATE user_achievements SET claimed = 1 WHERE user_id = ? AND achievement_id = ?",
+            cur = conn.execute(
+                "UPDATE user_achievements SET claimed = 1 WHERE user_id = ? AND achievement_id = ? AND claimed = 0",
                 (int(user_id), str(achievement_id)),
             )
+            if cur.rowcount == 0:
+                return {"success": False, "message": "Награда за это достижение уже получена!"}
 
         reward = ach["reward"]
         new_balance = add_coins(user_id, reward, reason=f"achievement:{achievement_id}")
@@ -4297,5 +4291,101 @@ def claim_all_achievement_rewards(user_id: int) -> dict:
         }
     except Exception as e:
         return {"success": False, "claimed_count": 0, "total_reward": 0, "message": f"Ошибка: {e}"}
+
+
+def _ensure_chat_day_log_table(conn) -> None:
+    """Гарантирует существование таблицы chat_day_log в SQLite и MySQL."""
+    if hasattr(conn, "_raw"):
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS chat_day_log (
+                id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                chat_id BIGINT NOT NULL,
+                msg_date VARCHAR(16) NOT NULL,
+                user_name VARCHAR(128) NOT NULL,
+                text TEXT NOT NULL,
+                created_at BIGINT NOT NULL,
+                INDEX idx_chat_day_log_date (chat_id, msg_date)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+            """
+        )
+    else:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS chat_day_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER NOT NULL,
+                msg_date TEXT NOT NULL,
+                user_name TEXT NOT NULL,
+                text TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_chat_day_log_date ON chat_day_log(chat_id, msg_date)"
+        )
+
+
+def log_chat_message(chat_id: int, user_name: str, text: str, msg_date: str | None = None) -> bool:
+    """Логирует текстовое сообщение чата за конкретную дату и удаляет записи старше 2 дней."""
+    clean_text = " ".join(str(text or "").split()).strip()[:1000]
+    if not clean_text:
+        return False
+    clean_user = " ".join(str(user_name or "").split()).strip()[:128] or "Игрок"
+
+    from datetime import date, datetime, timedelta, timezone
+    msk = timezone(timedelta(hours=3))
+    if not msg_date:
+        msg_date = datetime.now(msk).date().isoformat()
+    else:
+        msg_date = str(msg_date).strip()[:10]
+
+    try:
+        cutoff_date = (date.fromisoformat(msg_date) - timedelta(days=2)).isoformat()
+    except ValueError:
+        cutoff_date = (datetime.now(msk).date() - timedelta(days=2)).isoformat()
+
+    now_ts = int(time.time())
+    with _connect() as conn:
+        _ensure_chat_day_log_table(conn)
+        conn.execute(
+            """
+            INSERT INTO chat_day_log (chat_id, msg_date, user_name, text, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (int(chat_id), msg_date, clean_user, clean_text, now_ts),
+        )
+        conn.execute(
+            "DELETE FROM chat_day_log WHERE msg_date < ?",
+            (cutoff_date,),
+        )
+    return True
+
+
+def get_chat_day_messages(chat_id: int, target_date: str, limit: int = 40) -> list[dict]:
+    """Возвращает сообщения чата строго за указанную дату target_date в хронологическом порядке."""
+    target_date = str(target_date or "").strip()[:10]
+    if not target_date:
+        return []
+    limit = max(1, min(int(limit or 40), 200))
+    with _connect() as conn:
+        _ensure_chat_day_log_table(conn)
+        rows = conn.execute(
+            """
+            SELECT user_name, text, created_at
+            FROM chat_day_log
+            WHERE chat_id = ? AND msg_date = ?
+            ORDER BY id DESC
+            LIMIT ?
+            """,
+            (int(chat_id), target_date, limit),
+        ).fetchall()
+    rows = list(reversed(rows))
+    return [
+        {"user_name": r[0], "text": r[1], "created_at": r[2]}
+        for r in rows
+    ]
+
 
 

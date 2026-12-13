@@ -538,6 +538,10 @@ def handle_media(message):
     record_message(cid)
     state = chat_states[cid]
     user_name = message.from_user.first_name
+    try:
+        inventory_store.log_chat_message(cid, user_name, text)
+    except Exception:
+        pass
     media_type = (
         "Фото" if message.photo
         else "Видео" if message.video
@@ -638,8 +642,9 @@ def handle_media(message):
     system_prompt = get_system_prompt(state, goal, get_story_phase(state['story_turn']), user_name)
 
     if base64_image:
+        caption_part = f" Подпись: '{caption}'." if caption else ""
         vision_content = [
-            {"type": "text", "text": f"Тут фото от пользователя ({user_name}). Подпись: '{caption}'. Отреагируй от лица персонажа. Отвечай СТРОГО на русском!"},
+            {"type": "text", "text": f"Тут фото от пользователя ({user_name}).{caption_part} Отреагируй на то, что видишь на фото, от лица персонажа. Отвечай СТРОГО на русском!"},
             {"type": "image_url", "image_url": {"url": f"data:{media_mime};base64,{base64_image}"}},
         ]
         msgs = chat_histories[cid][:-1] + [{"role": "user", "content": vision_content}]
@@ -691,6 +696,10 @@ def handle_text(message):
     record_message(cid)
     state = chat_states[cid]
     user_name = message.from_user.first_name
+    try:
+        inventory_store.log_chat_message(cid, user_name, text)
+    except Exception:
+        pass
 
     if message.chat.type in ('group', 'supergroup'):
         chat_histories[cid].append({"role": "user", "content": f"[{user_name}]: {text}"})
@@ -763,11 +772,22 @@ def handle_text(message):
                 "коротко и в характере, не объясняй, что делал без него."
             )
         if inventory_store.check_daily_reward(cid, uid):
+            _daily_rewards = (
+                "Памятный жетон",
+                "Свежий пряник",
+                "Счастливая монетка",
+                "Кружка чая",
+                "Запасная изолента",
+            )
+            reward_item = _daily_rewards[abs(hash((cid, uid, state.get('date', '')))) % len(_daily_rewards)]
+            try:
+                inventory_store.add_item(cid, uid, reward_item)
+            except Exception:
+                pass
             system_prompt += (
                 f"\n\nЕЖЕДНЕВНАЯ НАГРАДА: {user_name} написал первым за сегодня. "
-                "Вплети в ответ, что даришь ему один небольшой предмет, подходящий персонажу "
-                "(бухгалтер-дракон — чек, рыцарь — блин, детектив — улику и т.д.). "
-                "Добавь [[ITEM_ADD:название]] в конец. Название — одно слово или короткая фраза."
+                f"Ты уже вручил игроку «{reward_item}» (предмет уже добавлен в его инвентарь, "
+                "НЕ используй тег [[ITEM_ADD]]), просто органично обыграй это вручение в речи."
             )
         if state.get('story_turn', 0) == 5:
             system_prompt += (
