@@ -25,6 +25,7 @@ from ai_client import get_ai_response
 import handlers
 import inventory as inventory_store
 import mini_app
+import video_reader
 
 # Метка сборки — печатается при старте, чтобы в логах Pterodactyl сразу было видно,
 # какая версия файлов реально запущена (полезно, когда правки заливаются по одному файлу).
@@ -538,17 +539,18 @@ def handle_media(message):
     record_message(cid)
     state = chat_states[cid]
     user_name = message.from_user.first_name
-    try:
-        inventory_store.log_chat_message(cid, user_name, text)
-    except Exception:
-        pass
+    is_video = video_reader.is_video_message(message)
     media_type = (
         "Фото" if message.photo
-        else "Видео" if message.video
         else "Видеокружок" if getattr(message, 'video_note', None)
+        else "Видео" if is_video
         else "Документ" if message.document
         else "Медиафайл"
     )
+    try:
+        inventory_store.log_chat_message(cid, user_name, caption or f"[{media_type}]")
+    except Exception:
+        pass
 
     if message.chat.type in ('group', 'supergroup'):
         chat_histories[cid].append({"role": "user", "content": f"[{user_name} показывает {media_type}]: {caption}"})
@@ -567,7 +569,6 @@ def handle_media(message):
     )
     if not addressed and message.reply_to_message and message.reply_to_message.from_user:
         return  # медиа в ответ другому человеку
-    is_video = bool(message.video or getattr(message, 'video_note', None))
     if is_video:
         state['video_count'] = state.get('video_count', 0) + 1
         target_video = state.setdefault('target_video_count', random.randint(1, 3))
@@ -588,68 +589,71 @@ def handle_media(message):
     time.sleep(random.uniform(0.5, 1.5))
 
     logger = logging.getLogger("DanilaTuev_Bot")
-    base64_image = ""
-    file_id = None
-    media_mime = "image/jpeg"
+    vision_content = None
+    video_meta_suffix = ""
 
-    # 1. Извлекаем file_id для фото, видео или видеосообщения (кружка)
-    if message.photo:
-        # Берем подходящее по размеру фото (последнее самое четкое, до 10MB)
-        # Если последнее слишком тяжелое (>10MB), берем предыдущее
-        chosen_photo = message.photo[-1]
-        if getattr(chosen_photo, 'file_size', 0) and chosen_photo.file_size > 10 * 1024 * 1024 and len(message.photo) > 1:
-            chosen_photo = message.photo[-2]
-        file_id = chosen_photo.file_id
+    if is_video:
+        # Чтение видео полностью без cv2: av / ffmpeg / imageio -> fallback на Telegram thumbnail -> metadata
+        video_res = video_reader.read_video_for_vision(bot, message, max_frames=3)
+        logger.info(
+            "Video read without cv2: source=%s, frames=%d, kind=%s",
+            video_res.source, len(video_res.frames), video_res.metadata.kind,
+        )
+        vision_content = video_reader.build_video_vision_content(video_res, user_name, caption)
+        video_meta_suffix = video_res.metadata.format_summary()
+    else:
+        base64_image = ""
+        file_id = None
         media_mime = "image/jpeg"
-    elif message.video and getattr(message.video, 'thumbnail', None):
-        file_id = message.video.thumbnail.file_id
-        media_mime = "image/jpeg"
-    elif getattr(message, 'video_note', None) and getattr(message.video_note, 'thumbnail', None):
-        file_id = message.video_note.thumbnail.file_id
-        media_mime = "image/jpeg"
-    elif message.document:
-        doc_mime = getattr(message.document, 'mime_type', '') or ''
-        if doc_mime.startswith('image/'):
-            # Если передали фото документом (без сжатия)
-            file_id = message.document.file_id
-            media_mime = doc_mime
-        elif getattr(message.document, 'thumbnail', None):
-            file_id = message.document.thumbnail.file_id
+
+        # 1. Извлекаем file_id для фото или документа-изображения
+        if message.photo:
+            chosen_photo = message.photo[-1]
+            if getattr(chosen_photo, 'file_size', 0) and chosen_photo.file_size > 10 * 1024 * 1024 and len(message.photo) > 1:
+                chosen_photo = message.photo[-2]
+            file_id = chosen_photo.file_id
             media_mime = "image/jpeg"
-
-    # 2. Скачивание файла без внешних тяжелых библиотек (cv2)
-    if file_id:
-        try:
-            info = bot.get_file(file_id)
-            # Защита от слишком больших файлов для памяти контейнера (лимит 15 МБ)
-            if getattr(info, 'file_size', 0) and info.file_size > 15 * 1024 * 1024:
-                logger.warning(f"Media file {file_id} exceeds 15MB limit ({info.file_size} bytes)")
+        elif message.document:
+            doc_mime = getattr(message.document, 'mime_type', '') or ''
+            if doc_mime.startswith('image/'):
+                file_id = message.document.file_id
+                media_mime = doc_mime
             else:
-                data = bot.download_file(info.file_path)
-                if data:
-                    # Валидируем mime по сигнатуре первых байтов
-                    if data.startswith(b'\x89PNG\r\n\x1a\n'):
-                        media_mime = 'image/png'
-                    elif data.startswith(b'RIFF') and data[8:12] == b'WEBP':
-                        media_mime = 'image/webp'
-                    elif data.startswith(b'\xff\xd8'):
-                        media_mime = 'image/jpeg'
-                    base64_image = base64.b64encode(data).decode('ascii')
-        except Exception as e:
-            logger.warning(f"Failed to download media file {file_id}: {type(e).__name__}: {e}")
+                thumb = getattr(message.document, 'thumbnail', None) or getattr(message.document, 'thumb', None)
+                if thumb and getattr(thumb, 'file_id', None):
+                    file_id = thumb.file_id
+                    media_mime = "image/jpeg"
+
+        # 2. Скачивание файла без внешних тяжелых библиотек (cv2)
+        if file_id:
+            try:
+                info = bot.get_file(file_id)
+                if getattr(info, 'file_size', 0) and info.file_size > 15 * 1024 * 1024:
+                    logger.warning(f"Media file {file_id} exceeds 15MB limit ({info.file_size} bytes)")
+                else:
+                    data = bot.download_file(info.file_path)
+                    if data:
+                        media_mime = video_reader.detect_image_mime(data, media_mime)
+                        base64_image = base64.b64encode(data).decode('ascii')
+            except Exception as e:
+                logger.warning(f"Failed to download media file {file_id}: {type(e).__name__}: {e}")
+
+        if base64_image:
+            caption_part = f" Подпись: '{caption}'." if caption else ""
+            vision_content = [
+                {"type": "text", "text": f"Тут фото от пользователя ({user_name}).{caption_part} Отреагируй на то, что видишь на фото, от лица персонажа. Отвечай СТРОГО на русском!"},
+                {"type": "image_url", "image_url": {"url": f"data:{media_mime};base64,{base64_image}"}},
+            ]
 
     state, goal = _prepare_turn(cid)
     system_prompt = get_system_prompt(state, goal, get_story_phase(state['story_turn']), user_name)
 
-    if base64_image:
-        caption_part = f" Подпись: '{caption}'." if caption else ""
-        vision_content = [
-            {"type": "text", "text": f"Тут фото от пользователя ({user_name}).{caption_part} Отреагируй на то, что видишь на фото, от лица персонажа. Отвечай СТРОГО на русском!"},
-            {"type": "image_url", "image_url": {"url": f"data:{media_mime};base64,{base64_image}"}},
-        ]
+    if vision_content:
         msgs = chat_histories[cid][:-1] + [{"role": "user", "content": vision_content}]
         is_vision = True
     else:
+        if is_video and video_meta_suffix and chat_histories[cid]:
+            chat_histories[cid][-1]["content"] += video_meta_suffix
         msgs = chat_histories[cid]
         is_vision = False
 
