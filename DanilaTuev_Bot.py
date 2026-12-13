@@ -516,6 +516,66 @@ def _remember_context_users(message, cid: int) -> None:
             continue
 
 
+def _extract_image_vision_content(msg, user_name: str, caption_text: str = "") -> list | None:
+    """Извлекает фото/документ-изображение из сообщения Telegram и формирует vision-контент."""
+    if msg is None:
+        return None
+
+    logger = logging.getLogger("DanilaTuev_Bot")
+    base64_image = ""
+    file_id = None
+    media_mime = "image/jpeg"
+
+    photos = getattr(msg, 'photo', None)
+    doc = getattr(msg, 'document', None)
+    if photos:
+        chosen_photo = photos[-1]
+        if getattr(chosen_photo, 'file_size', 0) and chosen_photo.file_size > 2 * 1024 * 1024 and len(photos) > 1:
+            chosen_photo = photos[-2]
+        file_id = chosen_photo.file_id
+        media_mime = "image/jpeg"
+    elif doc:
+        doc_mime = getattr(doc, 'mime_type', '') or ''
+        if doc_mime.startswith('image/'):
+            file_id = doc.file_id
+            media_mime = doc_mime
+        else:
+            thumb = getattr(doc, 'thumbnail', None) or getattr(doc, 'thumb', None)
+            if thumb and getattr(thumb, 'file_id', None):
+                file_id = thumb.file_id
+                media_mime = "image/jpeg"
+
+    if file_id:
+        try:
+            info = bot.get_file(file_id)
+            if getattr(info, 'file_size', 0) and info.file_size > 15 * 1024 * 1024:
+                logger.warning(f"Media file {file_id} exceeds 15MB limit ({info.file_size} bytes)")
+            else:
+                data = bot.download_file(info.file_path)
+                if data:
+                    media_mime = video_reader.detect_image_mime(data, media_mime)
+                    base64_image = base64.b64encode(data).decode('ascii')
+        except Exception as e:
+            logger.warning(f"Failed to download media file {file_id}: {type(e).__name__}: {e}")
+
+    if not base64_image:
+        return None
+
+    caption_clean = (caption_text or "").strip()
+    caption_part = f" Сообщение/подпись: '{caption_clean}'." if caption_clean else ""
+    return [
+        {
+            "type": "text",
+            "text": (
+                f"Тут фото от пользователя ({user_name}).{caption_part} "
+                "Внимательно рассмотри изображение и отреагируй именно на конкретные видимые детали на фото "
+                "от лица персонажа. Отвечай СТРОГО на русском!"
+            ),
+        },
+        {"type": "image_url", "image_url": {"url": f"data:{media_mime};base64,{base64_image}"}},
+    ]
+
+
 @bot.message_handler(content_types=['photo', 'video', 'video_note', 'document'])
 def handle_media(message):
     cid = message.chat.id
@@ -602,48 +662,7 @@ def handle_media(message):
         vision_content = video_reader.build_video_vision_content(video_res, user_name, caption)
         video_meta_suffix = video_res.metadata.format_summary()
     else:
-        base64_image = ""
-        file_id = None
-        media_mime = "image/jpeg"
-
-        # 1. Извлекаем file_id для фото или документа-изображения
-        if message.photo:
-            chosen_photo = message.photo[-1]
-            if getattr(chosen_photo, 'file_size', 0) and chosen_photo.file_size > 10 * 1024 * 1024 and len(message.photo) > 1:
-                chosen_photo = message.photo[-2]
-            file_id = chosen_photo.file_id
-            media_mime = "image/jpeg"
-        elif message.document:
-            doc_mime = getattr(message.document, 'mime_type', '') or ''
-            if doc_mime.startswith('image/'):
-                file_id = message.document.file_id
-                media_mime = doc_mime
-            else:
-                thumb = getattr(message.document, 'thumbnail', None) or getattr(message.document, 'thumb', None)
-                if thumb and getattr(thumb, 'file_id', None):
-                    file_id = thumb.file_id
-                    media_mime = "image/jpeg"
-
-        # 2. Скачивание файла без внешних тяжелых библиотек (cv2)
-        if file_id:
-            try:
-                info = bot.get_file(file_id)
-                if getattr(info, 'file_size', 0) and info.file_size > 15 * 1024 * 1024:
-                    logger.warning(f"Media file {file_id} exceeds 15MB limit ({info.file_size} bytes)")
-                else:
-                    data = bot.download_file(info.file_path)
-                    if data:
-                        media_mime = video_reader.detect_image_mime(data, media_mime)
-                        base64_image = base64.b64encode(data).decode('ascii')
-            except Exception as e:
-                logger.warning(f"Failed to download media file {file_id}: {type(e).__name__}: {e}")
-
-        if base64_image:
-            caption_part = f" Подпись: '{caption}'." if caption else ""
-            vision_content = [
-                {"type": "text", "text": f"Тут фото от пользователя ({user_name}).{caption_part} Отреагируй на то, что видишь на фото, от лица персонажа. Отвечай СТРОГО на русском!"},
-                {"type": "image_url", "image_url": {"url": f"data:{media_mime};base64,{base64_image}"}},
-            ]
+        vision_content = _extract_image_vision_content(message, user_name, caption)
 
     state, goal = _prepare_turn(cid)
     system_prompt = get_system_prompt(state, goal, get_story_phase(state['story_turn']), user_name)
@@ -810,11 +829,25 @@ def handle_text(message):
             except Exception:
                 pass
 
+    msgs_for_ai = chat_histories[cid]
+    is_vision_turn = False
+    replied_msg = getattr(message, 'reply_to_message', None)
+    if addressed and replied_msg is not None:
+        reply_vision = None
+        if video_reader.is_video_message(replied_msg):
+            video_res = video_reader.read_video_for_vision(bot, replied_msg, max_frames=3)
+            reply_vision = video_reader.build_video_vision_content(video_res, user_name, text)
+        elif getattr(replied_msg, 'photo', None) or getattr(replied_msg, 'document', None):
+            reply_vision = _extract_image_vision_content(replied_msg, user_name, text)
+        if reply_vision:
+            msgs_for_ai = chat_histories[cid][:-1] + [{"role": "user", "content": reply_vision}]
+            is_vision_turn = True
+
     bot.send_chat_action(cid, 'typing')
     time.sleep(random.uniform(0.8, 1.5))
 
     if not _generate_and_send(
-        cid, system_prompt, chat_histories[cid], state=state, force_death=force_death,
+        cid, system_prompt, msgs_for_ai, is_vision=is_vision_turn, reply_to=message, state=state, force_death=force_death,
         spontaneous=spontaneous,
         inventory_user_id=message.from_user.id if message.from_user else None,
         inventory_user_name=user_name,
@@ -829,7 +862,7 @@ def handle_text(message):
         bot.send_chat_action(cid, 'typing')
         time.sleep(random.uniform(2.0, 3.5))
         if not _generate_and_send(
-            cid, system_prompt, chat_histories[cid], state=state, force_death=force_death,
+            cid, system_prompt, msgs_for_ai, is_vision=is_vision_turn, reply_to=message, state=state, force_death=force_death,
             spontaneous=spontaneous,
             inventory_user_id=message.from_user.id if message.from_user else None,
             inventory_user_name=user_name,

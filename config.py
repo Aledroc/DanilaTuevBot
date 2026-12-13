@@ -79,11 +79,10 @@ TEXT_MODELS = [
 ]
 
 VISION_MODELS = [
-    "cohere/command-a-vision",
     "qwen/qwen3-vl-plus:free",
-    "sensenova/sensenova-6.8-flash-lite",
-    "qwen/qwen3-omni-flash:free",
     "qwen/qwen3.5-omni-plus:free",
+    "qwen/qwen3-omni-flash:free",
+    "sensenova/sensenova-6.8-flash-lite",
 ]
 
 OPENROUTER_VISION_MODELS = [

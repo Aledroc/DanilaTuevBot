@@ -67,7 +67,8 @@ class Qwen3TTSTests(unittest.TestCase):
         fake_wav = _make_dummy_wav()
         modulated_wav = _make_dummy_wav(frames=300)
         with patch.object(voice_client, "_qwen3_tts", return_value=fake_wav) as mock_qwen, \
-             patch.object(voice_client, "_apply_mood_prosody", return_value=modulated_wav) as mock_prosody:
+             patch.object(voice_client, "_apply_mood_prosody", return_value=modulated_wav) as mock_prosody, \
+             patch.object(voice_client, "_convert_audio_to_ogg", return_value=None):
             res = voice_client.synthesize_speech(
                 "Спокойная фраза",
                 mood="Злой пацан",
@@ -76,6 +77,41 @@ class Qwen3TTSTests(unittest.TestCase):
         mock_qwen.assert_called_once()
         mock_prosody.assert_called_once()
         self.assertEqual(mock_prosody.call_args.args[1], "angry")
+
+    def test_synthesize_speech_converts_wav_to_ogg_when_available(self):
+        fake_wav = _make_dummy_wav()
+        fake_ogg = b"OggS\x00dummy_opus"
+        with patch.object(voice_client, "_qwen3_tts", return_value=fake_wav), \
+             patch.object(voice_client, "_convert_audio_to_ogg", return_value=fake_ogg) as mock_ogg:
+            res = voice_client.synthesize_speech("Обычная фраза")
+        self.assertEqual(res, fake_ogg)
+        mock_ogg.assert_called_once()
+
+    def test_zerogpu_cooldown_and_cpu_mirror_fallback(self):
+        fake_wav = _make_dummy_wav()
+        voice_client._mirror_cooldown_until.clear()
+        called_mirrors = []
+
+        def fake_mirror_call(mirror, clean_text, ref_b64="", ref_mime="audio/ogg", ref_transcript=None, timeout=120):
+            called_mirrors.append(mirror["name"])
+            if mirror.get("zerogpu"):
+                return None, True
+            return fake_wav, False
+
+        try:
+            with patch.object(voice_client, "_call_qwen3_mirror", side_effect=fake_mirror_call):
+                out1 = voice_client._qwen3_tts("Проверка звука")
+                self.assertEqual(out1, fake_wav)
+                self.assertIn("qwen3-official-gpu", called_mirrors)
+                self.assertIn("qwen3-cpu-ayush", called_mirrors)
+                self.assertGreater(voice_client._mirror_cooldown_until.get("qwen3-official-gpu", 0), 0)
+
+                called_mirrors.clear()
+                out2 = voice_client._qwen3_tts("Второй запрос")
+                self.assertEqual(out2, fake_wav)
+                self.assertEqual(called_mirrors, ["qwen3-cpu-ayush"])
+        finally:
+            voice_client._mirror_cooldown_until.clear()
 
     def test_chat_manager_maybe_send_voice_passes_mood_override(self):
         cid = 999888777

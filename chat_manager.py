@@ -1184,7 +1184,7 @@ def _maybe_send_voice(cid, plain: str, reply_to=None) -> bool:
             bot.send_voice(
                 cid, (f'voice.{ext}', audio),
                 reply_to_message_id=reply_to.message_id if reply_to is not None else None,
-                timeout=20,
+                timeout=45,
             )
             return True
         else:
