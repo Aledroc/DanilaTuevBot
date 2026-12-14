@@ -176,6 +176,24 @@ class TestRecapAndItems(unittest.TestCase):
         self.assertIn("Компас", item_names)
         self.assertNotIn("Веревка", item_names)
 
+    def test_pre_granted_item_announces_in_chat(self):
+        cid = -100778000
+        uid = 44
+        msgs = [{"role": "user", "content": "[Дима]: Привет!"}]
+        with patch.object(chat_manager, "get_ai_response", return_value="Держи кружку чая!"), \
+             patch.object(chat_manager, "_deliver_reply"), \
+             patch.object(chat_manager.bot, "send_message") as mock_send:
+            ok = chat_manager._generate_and_send(
+                cid, "system", msgs,
+                inventory_user_id=uid,
+                inventory_user_name="Дима",
+                pre_granted_items=["Кружка чая"],
+            )
+        self.assertTrue(ok)
+        mock_send.assert_called_once()
+        sent_text = mock_send.call_args.args[1]
+        self.assertIn("🎒 Дима получает: <b>Кружка чая</b>", sent_text)
+
 
 if __name__ == "__main__":
     unittest.main()

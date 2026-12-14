@@ -785,6 +785,7 @@ def handle_text(message):
     system_prompt = get_system_prompt(state, goal, get_story_phase(state['story_turn']), user_name)
 
     # --- Механики вовлечённости (только адресованные, не в момент смерти) ---
+    daily_reward_added = []
     if addressed and message.from_user and not spontaneous:
         uid = message.from_user.id
         days_away = inventory_store.days_since_seen(cid, uid)
@@ -804,7 +805,9 @@ def handle_text(message):
             )
             reward_item = _daily_rewards[abs(hash((cid, uid, state.get('date', '')))) % len(_daily_rewards)]
             try:
-                inventory_store.add_item(cid, uid, reward_item)
+                granted = inventory_store.add_item(cid, uid, reward_item)
+                if granted:
+                    daily_reward_added.append(granted)
             except Exception:
                 pass
             system_prompt += (
@@ -853,6 +856,7 @@ def handle_text(message):
         inventory_user_name=user_name,
         inventory_target_user_id=container_loss_target[0] if container_loss_target else None,
         inventory_target_user_name=container_loss_target[1] if container_loss_target else None,
+        pre_granted_items=daily_reward_added,
     ):
         bot.send_message(
             cid,
@@ -868,6 +872,7 @@ def handle_text(message):
             inventory_user_name=user_name,
             inventory_target_user_id=container_loss_target[0] if container_loss_target else None,
             inventory_target_user_name=container_loss_target[1] if container_loss_target else None,
+            pre_granted_items=daily_reward_added,
         ):
             bot.send_message(cid, "⚙️ Нейронка не ответила. Напиши /err — там HTTP-код и причина.")
 

@@ -1222,7 +1222,7 @@ def _generate_and_send(cid, system_prompt, messages, is_vision=False, reply_to=N
                        _entrance=False, force_death=False, spontaneous=False,
                        inventory_user_id=None, inventory_user_name=None,
                        inventory_used_item=None, inventory_target_user_id=None,
-                       inventory_target_user_name=None) -> bool:
+                       inventory_target_user_name=None, pre_granted_items=None) -> bool:
     if inventory_user_id is not None:
         inventory_prompt_owner_id = inventory_target_user_id or inventory_user_id
         inventory_prompt_owner_name = (
@@ -1778,8 +1778,17 @@ def _generate_and_send(cid, system_prompt, messages, is_vision=False, reply_to=N
             is_private = reply_to is not None and reply_to.chat.type == 'private'
 
             # Сбор всех инвентарных событий в один компактный сервисный блок
+            announced_items = list(added)
+            if pre_granted_items:
+                for pre_item in pre_granted_items:
+                    if pre_item and not any(
+                        inventory_store.same_item_name(existing, pre_item)
+                        for existing in announced_items
+                    ):
+                        announced_items.append(pre_item)
+
             inv_alerts = []
-            for item_name in added:
+            for item_name in announced_items:
                 try:
                     inventory_store.increment_stat(cid, owner_id, "items_collected")
                 except Exception:
