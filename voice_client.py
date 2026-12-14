@@ -706,36 +706,26 @@ def detect_mood(text: str, mood_hint: str | None = None) -> str:
     return "neutral"
 
 
-_MOOD_PROSODY_PRESETS: dict[str, tuple[float, float, str]] = {
-    "angry": (0.94, 1.07, ",equalizer=f=180:t=q:w=1.2:g=3"),
-    "happy": (1.04, 1.03, ",equalizer=f=3000:t=q:w=1.5:g=2"),
-    "sad": (0.93, 0.91, ",lowpass=f=5500"),
-    "excited": (1.06, 1.10, ",equalizer=f=2500:t=q:w=1.4:g=2.5"),
+_MOOD_PROSODY_PRESETS: dict[str, tuple[float, str]] = {
+    "angry": (1.06, ",equalizer=f=180:t=q:w=1.2:g=3"),
+    "happy": (1.03, ",equalizer=f=3000:t=q:w=1.5:g=2"),
+    "sad": (0.92, ",lowpass=f=5500"),
+    "excited": (1.08, ",equalizer=f=2500:t=q:w=1.4:g=2"),
 }
 
 
 def _apply_mood_prosody(audio_bytes: bytes, mood: str, timeout: int = 30) -> bytes:
     """
-    Мягко меняет интонацию/высоту/темп и тембр аудио под настроение через ffmpeg.
+    Мягко меняет темп и эквализацию аудио под настроение через ffmpeg
+    без сдвига формант (без asetrate), сохраняя естественный тембр голоса.
     При mood='neutral' или отсутствии ffmpeg возвращает исходные байты без ошибки.
     """
     if not audio_bytes or mood not in _MOOD_PROSODY_PRESETS:
         return audio_bytes
 
-    pitch, speed, eq_filter = _MOOD_PROSODY_PRESETS[mood]
-    atempo = max(0.5, min(2.0, speed / pitch))
-
-    sample_rate = 24000
-    if audio_bytes.startswith(b"RIFF"):
-        try:
-            with wave.open(io.BytesIO(audio_bytes), "rb") as w:
-                sr = w.getframerate()
-                if 8000 <= sr <= 96000:
-                    sample_rate = sr
-        except Exception:
-            pass
-
-    af = f"asetrate={int(round(sample_rate * pitch))},aresample={sample_rate},atempo={atempo:.4f}{eq_filter}"
+    speed, eq_filter = _MOOD_PROSODY_PRESETS[mood]
+    atempo = max(0.5, min(2.0, speed))
+    af = f"atempo={atempo:.4f}{eq_filter}"
     try:
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "in.wav"
@@ -834,14 +824,15 @@ def synthesize_speech(
     ref_mime: str = "audio/ogg",
     ref_transcript: str | None = None,
     reference_id: str | None = None,
-    timeout: int = 120,
+    timeout: int = 75,
     mood: str | None = None,
+    max_total_seconds: float = 95.0,
 ) -> bytes | None:
     """
     Озвучивает текст голосом через единственную модель Qwen/Qwen3-TTS
-    с автоматической подстройкой интонации под настроение (mood).
-    Если текст длинный, разбивает его на смысловые предложения/куски,
-    озвучивает каждый кусок и склеивает аудиопоток.
+    с автоматической подстройкой интонации под настроение (mood) и лимитом общего времени.
+    Если текст длинный, разбивает его на смысловые предложения/куски (до 3 чанков),
+    озвучивает их в пределах max_total_seconds и склеивает аудиопоток.
     """
     resolved_mood = detect_mood(text, mood)
     text = _normalize_text_for_tts(text)
@@ -849,19 +840,27 @@ def synthesize_speech(
         logging.error("TTS unavailable: empty text after cleaning")
         return None
 
-    chunks = split_text_into_chunks(text, max_chars=500)
+    chunks = split_text_into_chunks(text, max_chars=550)[:3]
     if not chunks:
         return None
 
+    start_ts = time.monotonic()
+    chunk_timeout = min(timeout, 75)
     audio_parts = []
     for idx, chunk in enumerate(chunks):
+        if idx > 0 and (time.monotonic() - start_ts) >= max_total_seconds:
+            logging.info(
+                "TTS time budget (%.1fs) reached after %d/%d chunks; returning partial audio",
+                max_total_seconds, len(audio_parts), len(chunks),
+            )
+            break
         audio_chunk = _synthesize_single_chunk(
             text=chunk,
             ref_b64=ref_b64,
             ref_mime=ref_mime,
             ref_transcript=ref_transcript,
             reference_id=reference_id,
-            timeout=timeout,
+            timeout=chunk_timeout,
         )
         if not audio_chunk:
             logging.warning("TTS failed on chunk %d/%d: '%s'", idx + 1, len(chunks), chunk[:40])
@@ -873,9 +872,9 @@ def synthesize_speech(
         return None
 
     stitched = audio_parts[0] if len(audio_parts) == 1 else _stitch_audio_streams(audio_parts)
-    modulated = _apply_mood_prosody(stitched, resolved_mood, timeout=min(timeout, 30))
+    modulated = _apply_mood_prosody(stitched, resolved_mood, timeout=min(chunk_timeout, 30))
     if modulated and not modulated.startswith(b"OggS"):
-        ogg = _convert_audio_to_ogg(modulated, timeout=min(timeout, 30))
+        ogg = _convert_audio_to_ogg(modulated, timeout=min(chunk_timeout, 30))
         if ogg:
             return ogg
     return modulated
@@ -887,7 +886,7 @@ def _synthesize_single_chunk(
     ref_mime: str = "audio/ogg",
     ref_transcript: str | None = None,
     reference_id: str | None = None,
-    timeout: int = 120,
+    timeout: int = 75,
 ) -> bytes | None:
     """Синтез одного фрагмента исключительно через Qwen/Qwen3-TTS."""
     try:

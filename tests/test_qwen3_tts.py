@@ -113,6 +113,45 @@ class Qwen3TTSTests(unittest.TestCase):
         finally:
             voice_client._mirror_cooldown_until.clear()
 
+    def test_apply_mood_prosody_avoids_asetrate(self):
+        fake_wav = _make_dummy_wav()
+        captured_cmds = []
+
+        def fake_run(cmd, **kwargs):
+            captured_cmds.append(cmd)
+            out_path = cmd[-1]
+            with open(out_path, "wb") as f:
+                f.write(_make_dummy_wav(frames=260))
+
+        with patch.object(voice_client.subprocess, "run", side_effect=fake_run):
+            res = voice_client._apply_mood_prosody(fake_wav, "happy")
+
+        self.assertTrue(captured_cmds)
+        af_idx = captured_cmds[0].index("-af") + 1
+        af_val = captured_cmds[0][af_idx]
+        self.assertIn("atempo=", af_val)
+        self.assertNotIn("asetrate", af_val)
+        self.assertNotEqual(res, fake_wav)
+
+    def test_synthesize_speech_respects_budget_and_chunk_cap(self):
+        fake_wav = _make_dummy_wav()
+        long_sentence = "Это очень длинный куплет песни про гараж и друзей, который продолжается. "
+        long_text = long_sentence * 35  # > 2400 chars (would be 5+ chunks without cap)
+
+        with patch.object(voice_client, "_synthesize_single_chunk", return_value=fake_wav) as mock_chunk, \
+             patch.object(voice_client, "_convert_audio_to_ogg", return_value=None):
+            res = voice_client.synthesize_speech(long_text)
+        self.assertIsNotNone(res)
+        self.assertLessEqual(mock_chunk.call_count, 3)
+
+        # Time budget: after 1st chunk finishes, monotonic jumps past max_total_seconds -> stops at 1 chunk
+        with patch.object(voice_client.time, "monotonic", side_effect=[100.0, 250.0]), \
+             patch.object(voice_client, "_synthesize_single_chunk", return_value=fake_wav) as mock_budget_chunk, \
+             patch.object(voice_client, "_convert_audio_to_ogg", return_value=None):
+            res_budget = voice_client.synthesize_speech(long_text, max_total_seconds=95.0)
+        self.assertEqual(res_budget, fake_wav)
+        mock_budget_chunk.assert_called_once()
+
     def test_chat_manager_maybe_send_voice_passes_mood_override(self):
         cid = 999888777
         fake_wav = _make_dummy_wav()
