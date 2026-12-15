@@ -4,7 +4,7 @@ import html
 import re
 import logging
 from datetime import date, datetime, timezone, timedelta
-from threading import Thread
+from threading import Thread, Event
 
 import config
 from config import (
@@ -1188,11 +1188,19 @@ def _maybe_send_voice(cid, plain: str, reply_to=None) -> bool:
     if not text:
         return False
     ref = voice_refs[cid]
+    stop_pulse = Event()
+
+    def _voice_action_pulse():
+        while not stop_pulse.is_set():
+            try:
+                bot.send_chat_action(cid, 'record_voice')
+            except Exception:
+                pass
+            stop_pulse.wait(4.5)
+
+    pulse_thread = Thread(target=_voice_action_pulse, name=f"voice_pulse_{cid}", daemon=True)
+    pulse_thread.start()
     try:
-        try:
-            bot.send_chat_action(cid, 'record_voice')
-        except Exception:
-            pass
         mood_hint = None
         try:
             mood_override = inventory_store.get_chat_mood_override(cid)
@@ -1200,13 +1208,16 @@ def _maybe_send_voice(cid, plain: str, reply_to=None) -> bool:
                 mood_hint = mood_override["mood"]
         except Exception:
             pass
-        audio = synthesize_speech(
-            text,
-            ref.get('audio_b64'),
-            ref.get('mime', 'audio/ogg'),
-            ref.get('transcript'),
-            mood=mood_hint,
-        )
+        try:
+            audio = synthesize_speech(
+                text,
+                ref.get('audio_b64'),
+                ref.get('mime', 'audio/ogg'),
+                ref.get('transcript'),
+                mood=mood_hint,
+            )
+        finally:
+            stop_pulse.set()
         if audio:
             logging.info("Sending Telegram voice message: %d bytes", len(audio))
             ext = 'wav' if audio.startswith(b'RIFF') else 'ogg'
@@ -1220,6 +1231,7 @@ def _maybe_send_voice(cid, plain: str, reply_to=None) -> bool:
             logging.error("TTS returned no audio for chat %s", cid)
             return False
     except Exception as voice_err:
+        stop_pulse.set()
         logging.warning("Failed to send Telegram voice message: %s", voice_err)
         return False
 
@@ -1465,11 +1477,19 @@ def _generate_and_send(cid, system_prompt, messages, is_vision=False, reply_to=N
             "без дежурных отписок и не уходи в старые темы чата."
         )
     else:
-        tokens, max_sent, max_chars = 1100, 5, 2000
-        system_prompt += (
-            "\n\nТЕКУЩИЙ ФОРМАТ: полнокровная колоритная реплика. Ответь в 3-5 предложениях: "
-            "живое действие в *звёздочках*, сочный ответ и сюжетная зацепка к собеседнику или окружению."
-        )
+        _is_voice_chat = bool(voice_enabled.get(cid))
+        if _is_voice_chat:
+            tokens, max_sent, max_chars = 500, 3, 420
+            system_prompt += (
+                "\n\nТЕКУЩИЙ ФОРМАТ (ГОЛОСОВОЙ ОТВЕТ): ответь ярко, живо и по делу в 1-3 коротких предложениях "
+                "(без длинных монологов), чтобы голосом звучало бодро и быстро."
+            )
+        else:
+            tokens, max_sent, max_chars = 1100, 5, 2000
+            system_prompt += (
+                "\n\nТЕКУЩИЙ ФОРМАТ: полнокровная колоритная реплика. Ответь в 3-5 предложениях: "
+                "живое действие в *звёздочках*, сочный ответ и сюжетная зацепка к собеседнику или окружению."
+            )
 
     if style_prompt and _STORY_TAIL_RE.search(style_prompt):
         # Last word wins: the generic length rule above must not cut the story.
