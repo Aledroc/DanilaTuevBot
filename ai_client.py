@@ -156,7 +156,7 @@ def get_ai_response(system_prompt, messages=None, max_tokens=MAX_RESPONSE_TOKENS
     if messages:
         payload.extend(messages)
 
-    timeout = 60 if is_vision else (75 if max_tokens >= 1500 else 40)
+    timeout = 45 if is_vision else (60 if max_tokens >= 1500 else 20)
     headers = {
         "Authorization": f"Bearer {XKIRO_API_KEY}",
         "Content-Type": "application/json",

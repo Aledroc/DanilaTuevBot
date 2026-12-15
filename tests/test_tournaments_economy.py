@@ -302,6 +302,29 @@ class TestTournamentsAndEconomy(unittest.TestCase):
         self.assertFalse(inventory.spend_coins(uid, inventory.get_user_coins(uid) + 1))
         self.assertGreaterEqual(inventory.get_user_coins(uid), 0)
 
+    def test_5_unawarded_finished_seasons_and_chat_announcement(self):
+        import chat_manager
+
+        chat_id = -100777
+        week1_meta = ("season_2026_w49", 49, "2026-11-30", "2026-12-06")
+        with patch.object(inventory, "_get_current_season_meta", return_value=week1_meta):
+            inventory.record_game_score("timberjack", 11, "Champion", chat_id=chat_id, score=500)
+
+        finished = inventory.get_unawarded_finished_seasons(today_iso="2026-12-15")
+        self.assertIn("season_2026_w49", finished)
+
+        with patch.object(inventory, "get_all_group_chat_ids", return_value=[chat_id]), \
+             patch.object(chat_manager.bot, "send_message") as mock_send:
+            announced = chat_manager.announce_weekly_cup_winners(season_id="season_2026_w49")
+
+        self.assertEqual(len(announced), 1)
+        mock_send.assert_called_once()
+        sent_cid, sent_text = mock_send.call_args.args[:2]
+        self.assertEqual(sent_cid, chat_id)
+        self.assertIn("ИТОГИ ЕЖЕНЕДЕЛЬНОГО КУБКА ЧАТА", sent_text)
+        self.assertIn("Champion", sent_text)
+        self.assertEqual(inventory.get_unawarded_finished_seasons(today_iso="2026-12-15"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

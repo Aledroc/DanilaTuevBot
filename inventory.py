@@ -3506,6 +3506,31 @@ def get_tournament_leaderboard(season_id: str | None = None, chat_id: int | None
         return []
 
 
+def get_unawarded_finished_seasons(today_iso: str | None = None) -> list[str]:
+    """Возвращает список season_id завершённых турниров, по которым ещё не подведены итоги."""
+    if not today_iso:
+        import datetime as _dt
+        today_iso = _dt.datetime.now(_dt.timezone(_dt.timedelta(hours=3))).date().isoformat()
+    try:
+        with _connect() as conn:
+            _ensure_tournament_tables(conn)
+            rows = conn.execute(
+                """
+                SELECT season_id
+                FROM weekly_tournaments
+                WHERE COALESCE(awarded, 0) = 0
+                  AND end_date IS NOT NULL
+                  AND end_date != ''
+                  AND end_date < ?
+                ORDER BY end_date ASC
+                """,
+                (today_iso,),
+            ).fetchall()
+            return [str(r[0]) for r in rows if r and r[0]]
+    except Exception:
+        return []
+
+
 def award_weekly_tournament_winners(season_id: str | None = None) -> list[dict]:
     """Подводит итоги турнира: начисляет монеты и почетные титулы топ-3 призерам.
     Идемпотентна: повторный вызов для того же season_id награды не дублирует.

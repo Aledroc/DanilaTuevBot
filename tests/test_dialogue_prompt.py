@@ -89,19 +89,27 @@ class TestDialoguePrompt(unittest.TestCase):
         )
         self.assertNotIn("АНТИ-ПОВТОР (СТРОГО):", prompt)
 
-    def test_prepare_turn_refreshes_goal_every_5_turns(self):
+    def test_prepare_turn_refreshes_goal_every_4_turns(self):
         chat_states[self.cid] = {
             "full_name": "Данила Туев",
             "desc": "Суровый механик",
-            "story_turn": 4,
+            "story_turn": 3,
         }
         chat_goals[self.cid] = "Старая цель"
 
         with patch.object(chat_manager, "_refresh_goal_async") as mock_refresh:
             state, goal = chat_manager._prepare_turn(self.cid)
-            self.assertEqual(state["story_turn"], 5)
+            self.assertEqual(state["story_turn"], 4)
             self.assertEqual(goal, "Старая цель")
             mock_refresh.assert_called_once_with(self.cid, state, "Старая цель")
+
+    def test_story_phase_cycles_every_4_turns(self):
+        self.assertIn("ЗАВЯЗКА", chat_manager.get_story_phase(1))
+        self.assertIn("ДЕЙСТВИЕ", chat_manager.get_story_phase(2))
+        self.assertIn("КУЛЬМИНАЦИЯ", chat_manager.get_story_phase(3))
+        self.assertIn("РАЗВЯЗКА", chat_manager.get_story_phase(4))
+        self.assertIn("ЗАВЯЗКА", chat_manager.get_story_phase(5))
+        self.assertIn("РАЗВЯЗКА", chat_manager.get_story_phase(8))
 
     def test_evolve_chat_goal_uses_ai_response(self):
         chat_histories[self.cid] = [

@@ -70,11 +70,11 @@ STT_API_URL = os.getenv('STT_API_URL', 'https://nordrouter.com/v1/chat/completio
 STT_MODEL = os.getenv('STT_MODEL', 'google/gemini-omni-flash-preview')
 
 TEXT_MODELS = [
-    "mistralai/mistral-large-2512",
+    "mistralai/mistral-small-2603",
     "mistralai/ministral-14b",
     "sensenova/sensenova-6.8-flash-lite",
+    "mistralai/mistral-large-2512",
     "cohere/command-a",
-    "mistralai/mistral-small-2603",
     "cohere/command-r7b-12-2024",
 ]
 
@@ -168,5 +168,5 @@ LAST_AI_TRACE = "ошибок пока не было"
 ai_debug: dict = {}
 
 _last_ai_call = 0.0
-_AI_MIN_INTERVAL = 2.0
+_AI_MIN_INTERVAL = 0.5
 _AI_429_BACKOFF = 5.0
