@@ -181,6 +181,43 @@ class Qwen3TTSTests(unittest.TestCase):
             else:
                 chat_manager.voice_refs[cid] = orig_ref
 
+    def test_sse_wall_clock_deadline_aborts_heartbeat_loop(self):
+        mirror = {
+            "name": "qwen3-cpu-ayush",
+            "host": "https://example.hf.space",
+            "endpoint": "generate_voice_clone",
+            "mode": "clone_full",
+            "model_size": "0.6B",
+            "zerogpu": False,
+        }
+        post_resp = MagicMock()
+        post_resp.json.return_value = {"event_id": "evt1"}
+        post_resp.raise_for_status.return_value = None
+
+        sse_resp = MagicMock()
+        sse_resp.raise_for_status.return_value = None
+        sse_resp.__enter__.return_value = sse_resp
+        sse_resp.__exit__.return_value = False
+        # Бесконечный поток heartbeat-ов от Gradio, пока не сработает deadline
+        sse_resp.iter_lines.return_value = iter([
+            "event: heartbeat",
+            "data: null",
+            "event: heartbeat",
+            "data: null",
+            "event: heartbeat",
+            "data: null",
+        ])
+
+        with patch.object(voice_client, "_prepare_reference_for_qwen3", return_value=({"url": "x"}, "ref")), \
+             patch.object(voice_client, "_throttle_tts"), \
+             patch.object(voice_client.requests, "post", return_value=post_resp), \
+             patch.object(voice_client.requests, "get", return_value=sse_resp), \
+             patch.object(voice_client.time, "monotonic", side_effect=[100.0, 105.0, 112.0]):
+            wav, should_cooldown = voice_client._call_qwen3_mirror(mirror, "Привет", timeout=10)
+
+        self.assertIsNone(wav)
+        self.assertTrue(should_cooldown)
+
 
 if __name__ == "__main__":
     unittest.main()

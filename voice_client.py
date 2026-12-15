@@ -46,6 +46,7 @@ QWEN3_TTS_MIRRORS = [
     },
 ]
 _ZEROGPU_COOLDOWN_SEC = 900.0
+_MIRROR_TIMEOUT_COOLDOWN_SEC = 180.0
 _mirror_cooldown_until: dict[str, float] = {}
 QWEN3_DEFAULT_REF_URL = "https://raw.githubusercontent.com/Aledroc/DanilaTuevBot/main/voices/danila.ogg"
 _KNOWN_RAW_VOICES = {
@@ -511,7 +512,7 @@ def _call_qwen3_mirror(
     ref_b64: str = "",
     ref_mime: str = "audio/ogg",
     ref_transcript: str | None = None,
-    timeout: int = 120,
+    timeout: int = 45,
 ) -> tuple[bytes | None, bool]:
     """
     Вызывает конкретное зеркало Qwen3-TTS.
@@ -520,6 +521,7 @@ def _call_qwen3_mirror(
     host = mirror["host"]
     endpoint = mirror["endpoint"].lstrip("/")
     is_zerogpu = bool(mirror.get("zerogpu"))
+    deadline = time.monotonic() + max(5, int(timeout))
     # Не отправляем HF-токен сторонним CPU-зеркалам; для ZeroGPU пробуем без токена
     # (или с токеном — публичные CPU-зеркала вообще не требуют авторизации).
     auth_headers: dict[str, str] = {}
@@ -538,7 +540,7 @@ def _call_qwen3_mirror(
             f"{host}/gradio_api/call/{endpoint}",
             json={"data": data},
             headers=post_headers,
-            timeout=20,
+            timeout=15,
         )
         post_resp.raise_for_status()
         event_id = post_resp.json().get("event_id")
@@ -548,10 +550,14 @@ def _call_qwen3_mirror(
 
         sse_url = f"{host}/gradio_api/call/{endpoint}/{event_id}"
         result_data = None
-        with requests.get(sse_url, headers=auth_headers, stream=True, timeout=timeout) as sse_resp:
+        sse_sock_timeout = (10, min(max(5, int(timeout)), 25))
+        with requests.get(sse_url, headers=auth_headers, stream=True, timeout=sse_sock_timeout) as sse_resp:
             sse_resp.raise_for_status()
             current_event = None
             for raw_line in sse_resp.iter_lines(decode_unicode=True):
+                if time.monotonic() > deadline:
+                    logging.warning("Qwen3-TTS (%s) exceeded wall-clock timeout (%ds)", mirror["name"], timeout)
+                    return None, True
                 if raw_line is None:
                     continue
                 line = raw_line.strip()
@@ -586,7 +592,12 @@ def _call_qwen3_mirror(
             logging.error("Qwen3-TTS (%s) не вернул URL аудио: %s", mirror["name"], result_data)
             return None, False
 
-        wav_bytes = _download_gradio_audio(audio_url, auth_headers, timeout=min(timeout, 60))
+        remaining = deadline - time.monotonic()
+        if remaining <= 1:
+            logging.warning("Qwen3-TTS (%s) exceeded wall-clock timeout before audio download (%ds)", mirror["name"], timeout)
+            return None, True
+
+        wav_bytes = _download_gradio_audio(audio_url, auth_headers, timeout=max(10, int(min(remaining, 30))))
         if wav_bytes:
             logging.info("Qwen3-TTS (%s) успешно синтезировал %d байт аудио", mirror["name"], len(wav_bytes))
             return wav_bytes, False
@@ -602,7 +613,7 @@ def _qwen3_tts(
     ref_b64: str = "",
     ref_mime: str = "audio/ogg",
     ref_transcript: str | None = None,
-    timeout: int = 120,
+    timeout: int = 75,
 ) -> bytes | None:
     """Синтезирует русскую речь исключительно через пул зеркал Qwen/Qwen3-TTS."""
     clean_text = _normalize_text_for_tts(text)
@@ -610,25 +621,31 @@ def _qwen3_tts(
         return None
 
     logging.info("Qwen3-TTS синтез (%d симв.): '%s'", len(clean_text), clean_text[:60])
+    overall_deadline = time.monotonic() + max(15, int(timeout))
     now = time.time()
     for mirror in QWEN3_TTS_MIRRORS:
         name = mirror["name"]
         cooldown_until = _mirror_cooldown_until.get(name, 0.0)
         if cooldown_until > now:
             continue
+        remaining = overall_deadline - time.monotonic()
+        if remaining < 5:
+            break
+        per_mirror_timeout = int(min(remaining, 35))
         wav_bytes, should_cooldown = _call_qwen3_mirror(
             mirror,
             clean_text=clean_text,
             ref_b64=ref_b64,
             ref_mime=ref_mime,
             ref_transcript=ref_transcript,
-            timeout=timeout,
+            timeout=per_mirror_timeout,
         )
         if wav_bytes:
             return wav_bytes
         if should_cooldown:
-            _mirror_cooldown_until[name] = time.time() + _ZEROGPU_COOLDOWN_SEC
-            logging.info("Qwen3-TTS mirror %s placed on %.0fs cooldown", name, _ZEROGPU_COOLDOWN_SEC)
+            cd_sec = _ZEROGPU_COOLDOWN_SEC if mirror.get("zerogpu") else _MIRROR_TIMEOUT_COOLDOWN_SEC
+            _mirror_cooldown_until[name] = time.time() + cd_sec
+            logging.info("Qwen3-TTS mirror %s placed on %.0fs cooldown", name, cd_sec)
     return None
 
 
