@@ -1477,19 +1477,11 @@ def _generate_and_send(cid, system_prompt, messages, is_vision=False, reply_to=N
             "без дежурных отписок и не уходи в старые темы чата."
         )
     else:
-        _is_voice_chat = bool(voice_enabled.get(cid))
-        if _is_voice_chat:
-            tokens, max_sent, max_chars = 500, 3, 420
-            system_prompt += (
-                "\n\nТЕКУЩИЙ ФОРМАТ (ГОЛОСОВОЙ ОТВЕТ): ответь ярко, живо и по делу в 1-3 коротких предложениях "
-                "(без длинных монологов), чтобы голосом звучало бодро и быстро."
-            )
-        else:
-            tokens, max_sent, max_chars = 1100, 5, 2000
-            system_prompt += (
-                "\n\nТЕКУЩИЙ ФОРМАТ: полнокровная колоритная реплика. Ответь в 3-5 предложениях: "
-                "живое действие в *звёздочках*, сочный ответ и сюжетная зацепка к собеседнику или окружению."
-            )
+        tokens, max_sent, max_chars = 1100, 5, 2000
+        system_prompt += (
+            "\n\nТЕКУЩИЙ ФОРМАТ: полнокровная колоритная реплика. Ответь в 3-5 предложениях: "
+            "живое действие в *звёздочках*, сочный ответ и сюжетная зацепка к собеседнику или окружению."
+        )
 
     if style_prompt and _STORY_TAIL_RE.search(style_prompt):
         # Last word wins: the generic length rule above must not cut the story.

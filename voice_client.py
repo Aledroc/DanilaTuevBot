@@ -824,14 +824,14 @@ def synthesize_speech(
     ref_mime: str = "audio/ogg",
     ref_transcript: str | None = None,
     reference_id: str | None = None,
-    timeout: int = 45,
+    timeout: int = 75,
     mood: str | None = None,
-    max_total_seconds: float = 50.0,
+    max_total_seconds: float = 95.0,
 ) -> bytes | None:
     """
     Озвучивает текст голосом через единственную модель Qwen/Qwen3-TTS
     с автоматической подстройкой интонации под настроение (mood) и лимитом общего времени.
-    Если текст длинный, разбивает его на смысловые предложения/куски (до 2 чанков по 300 символов),
+    Если текст длинный, разбивает его на смысловые предложения/куски (до 3 чанков по 550 символов),
     озвучивает их в пределах max_total_seconds и склеивает аудиопоток.
     """
     resolved_mood = detect_mood(text, mood)
@@ -840,12 +840,12 @@ def synthesize_speech(
         logging.error("TTS unavailable: empty text after cleaning")
         return None
 
-    chunks = split_text_into_chunks(text, max_chars=300)[:2]
+    chunks = split_text_into_chunks(text, max_chars=550)[:3]
     if not chunks:
         return None
 
     start_ts = time.monotonic()
-    chunk_timeout = min(timeout, 45)
+    chunk_timeout = min(timeout, 75)
     audio_parts = []
     for idx, chunk in enumerate(chunks):
         if idx > 0 and (time.monotonic() - start_ts) >= max_total_seconds:
