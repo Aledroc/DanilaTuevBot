@@ -568,8 +568,11 @@ def _extract_image_vision_content(msg, user_name: str, caption_text: str = "") -
             "type": "text",
             "text": (
                 f"Тут фото от пользователя ({user_name}).{caption_part} "
-                "Внимательно рассмотри изображение и отреагируй именно на конкретные видимые детали на фото "
-                "от лица персонажа. Отвечай СТРОГО на русском!"
+                "Внимательно рассмотри картинку, прочитай любой текст/подписи на ней (если это мем или скрин) "
+                "и пойми суть ситуации или шутки. Ответь смешно, метко и по делу от лица персонажа — "
+                "зацепись за 1–2 конкретные детали или надписи на фото, подколи или обыграй ситуацию. "
+                "ЗАПРЕЩЕНЫ ленивые отмазки и штампы вроде «ты чего с ума сошёл», «что за ерунда», "
+                "«ну ты даёшь», «ничего себе» или уход от темы! Отвечай СТРОГО на русском!"
             ),
         },
         {"type": "image_url", "image_url": {"url": f"data:{media_mime};base64,{base64_image}"}},
@@ -668,7 +671,7 @@ def handle_media(message):
     system_prompt = get_system_prompt(state, goal, get_story_phase(state['story_turn']), user_name)
 
     if vision_content:
-        msgs = chat_histories[cid][:-1] + [{"role": "user", "content": vision_content}]
+        msgs = chat_histories[cid][-4:-1] + [{"role": "user", "content": vision_content}]
         is_vision = True
     else:
         if is_video and video_meta_suffix and chat_histories[cid]:
@@ -843,7 +846,7 @@ def handle_text(message):
         elif getattr(replied_msg, 'photo', None) or getattr(replied_msg, 'document', None):
             reply_vision = _extract_image_vision_content(replied_msg, user_name, text)
         if reply_vision:
-            msgs_for_ai = chat_histories[cid][:-1] + [{"role": "user", "content": reply_vision}]
+            msgs_for_ai = chat_histories[cid][-4:-1] + [{"role": "user", "content": reply_vision}]
             is_vision_turn = True
 
     bot.send_chat_action(cid, 'typing')
