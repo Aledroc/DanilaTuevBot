@@ -103,13 +103,13 @@ class Qwen3TTSTests(unittest.TestCase):
                 out1 = voice_client._qwen3_tts("Проверка звука")
                 self.assertEqual(out1, fake_wav)
                 self.assertIn("qwen3-official-gpu", called_mirrors)
-                self.assertIn("qwen3-cpu-ayush", called_mirrors)
+                self.assertIn("qwen3-cpu-nagatori", called_mirrors)
                 self.assertGreater(voice_client._mirror_cooldown_until.get("qwen3-official-gpu", 0), 0)
 
                 called_mirrors.clear()
                 out2 = voice_client._qwen3_tts("Второй запрос")
                 self.assertEqual(out2, fake_wav)
-                self.assertEqual(called_mirrors, ["qwen3-cpu-ayush"])
+                self.assertEqual(called_mirrors, ["qwen3-cpu-nagatori"])
         finally:
             voice_client._mirror_cooldown_until.clear()
 
@@ -217,6 +217,46 @@ class Qwen3TTSTests(unittest.TestCase):
 
         self.assertIsNone(wav)
         self.assertTrue(should_cooldown)
+
+    def test_hf_token_sent_only_to_zerogpu_and_falls_back_to_anon(self):
+        fake_wav = _make_dummy_wav()
+        zerogpu_mirror = {
+            "name": "qwen3-official-gpu",
+            "host": "https://example.hf.space",
+            "endpoint": "generate_voice_clone",
+            "mode": "clone_full",
+            "model_size": "1.7B",
+            "zerogpu": True,
+        }
+        cpu_mirror = {
+            "name": "qwen3-cpu-nagatori",
+            "host": "https://cpu.example.hf.space",
+            "endpoint": "generate_speech",
+            "mode": "clone_simple",
+            "model_size": None,
+            "zerogpu": False,
+        }
+
+        seen_headers = []
+
+        def fake_attempt(**kwargs):
+            seen_headers.append(dict(kwargs["auth_headers"]))
+            if kwargs["auth_headers"]:
+                return None, True, True
+            return fake_wav, False, False
+
+        with patch.object(voice_client, "HUGGINGFACE_TOKEN", "hf_test_token_123"), \
+             patch.object(voice_client, "_attempt_qwen3_mirror", side_effect=fake_attempt):
+            wav_gpu, cd_gpu = voice_client._call_qwen3_mirror(zerogpu_mirror, "Привет", timeout=30)
+            self.assertEqual(wav_gpu, fake_wav)
+            self.assertFalse(cd_gpu)
+            self.assertEqual(seen_headers, [{"Authorization": "Bearer hf_test_token_123"}, {}])
+
+            seen_headers.clear()
+            wav_cpu, cd_cpu = voice_client._call_qwen3_mirror(cpu_mirror, "Привет", timeout=30)
+            self.assertEqual(wav_cpu, fake_wav)
+            self.assertFalse(cd_cpu)
+            self.assertEqual(seen_headers, [{}])
 
 
 if __name__ == "__main__":

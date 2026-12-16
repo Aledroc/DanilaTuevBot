@@ -29,12 +29,12 @@ QWEN3_TTS_MIRRORS = [
         "zerogpu": True,
     },
     {
-        "name": "qwen3-cpu-ayush",
-        "host": "https://ayush77uh-qwen3-tts-api.hf.space",
+        "name": "qwen3-gpu-katyado",
+        "host": "https://katyado-qwen3-tts.hf.space",
         "endpoint": "generate_voice_clone",
         "mode": "clone_full",
-        "model_size": "0.6B",
-        "zerogpu": False,
+        "model_size": "1.7B",
+        "zerogpu": True,
     },
     {
         "name": "qwen3-cpu-nagatori",
@@ -42,6 +42,14 @@ QWEN3_TTS_MIRRORS = [
         "endpoint": "generate_speech",
         "mode": "clone_simple",
         "model_size": None,
+        "zerogpu": False,
+    },
+    {
+        "name": "qwen3-cpu-ayush",
+        "host": "https://ayush77uh-qwen3-tts-api.hf.space",
+        "endpoint": "generate_voice_clone",
+        "mode": "clone_full",
+        "model_size": "0.6B",
         "zerogpu": False,
     },
 ]
@@ -452,7 +460,7 @@ def _prepare_reference_for_qwen3(
 def _download_gradio_audio(audio_url: str, auth_headers: dict[str, str], timeout: int = 60) -> bytes | None:
     """Скачивает сгенерированный аудиофайл с Gradio Space (с Range-fallback при обрыве потока)."""
     try:
-        resp = requests.get(audio_url, headers=auth_headers, timeout=(10, min(timeout, 5)))
+        resp = requests.get(audio_url, headers=auth_headers, timeout=(5, min(timeout, 4)))
         resp.raise_for_status()
         if resp.content:
             return resp.content
@@ -506,25 +514,23 @@ def _download_gradio_audio(audio_url: str, auth_headers: dict[str, str], timeout
         return None
 
 
-def _call_qwen3_mirror(
+def _attempt_qwen3_mirror(
     mirror: dict,
     clean_text: str,
-    ref_b64: str = "",
-    ref_mime: str = "audio/ogg",
-    ref_transcript: str | None = None,
-    timeout: int = 45,
-) -> tuple[bytes | None, bool]:
+    ref_b64: str,
+    ref_mime: str,
+    ref_transcript: str | None,
+    auth_headers: dict[str, str],
+    deadline: float,
+    timeout: int,
+) -> tuple[bytes | None, bool, bool]:
     """
-    Вызывает конкретное зеркало Qwen3-TTS.
-    Возвращает (audio_bytes, should_cooldown).
+    Выполняет одну попытку синтеза на зеркале Qwen3-TTS с заданными auth_headers.
+    Возвращает (audio_bytes, should_cooldown, allow_anon_retry).
     """
     host = mirror["host"]
     endpoint = mirror["endpoint"].lstrip("/")
     is_zerogpu = bool(mirror.get("zerogpu"))
-    deadline = time.monotonic() + max(5, int(timeout))
-    # Не отправляем HF-токен сторонним CPU-зеркалам; для ZeroGPU пробуем без токена
-    # (или с токеном — публичные CPU-зеркала вообще не требуют авторизации).
-    auth_headers: dict[str, str] = {}
     ref_file, ref_text = _prepare_reference_for_qwen3(
         ref_b64, ref_mime, ref_transcript, upload_host=host, auth_headers=auth_headers
     )
@@ -542,11 +548,14 @@ def _call_qwen3_mirror(
             headers=post_headers,
             timeout=15,
         )
+        if post_resp.status_code in (401, 403) and auth_headers:
+            logging.warning("Qwen3-TTS (%s) auth HTTP %s, retrying anonymous", mirror["name"], post_resp.status_code)
+            return None, True, True
         post_resp.raise_for_status()
         event_id = post_resp.json().get("event_id")
         if not event_id:
             logging.error("Qwen3-TTS (%s) не вернул event_id: %s", mirror["name"], post_resp.text[:200])
-            return None, False
+            return None, False, False
 
         sse_url = f"{host}/gradio_api/call/{endpoint}/{event_id}"
         result_data = None
@@ -557,7 +566,7 @@ def _call_qwen3_mirror(
             for raw_line in sse_resp.iter_lines(decode_unicode=True):
                 if time.monotonic() > deadline:
                     logging.warning("Qwen3-TTS (%s) exceeded wall-clock timeout (%ds)", mirror["name"], timeout)
-                    return None, True
+                    return None, True, False
                 if raw_line is None:
                     continue
                 line = raw_line.strip()
@@ -572,11 +581,11 @@ def _call_qwen3_mirror(
                         break
                     if current_event == "error":
                         logging.warning("Qwen3-TTS (%s) SSE error: %s", mirror["name"], payload_str)
-                        return None, is_zerogpu
+                        return None, is_zerogpu, bool(is_zerogpu and auth_headers)
 
         if not result_data:
             logging.warning("Qwen3-TTS (%s) SSE stream ended without result", mirror["name"])
-            return None, False
+            return None, False, False
 
         item = result_data[0] if isinstance(result_data, list) else result_data
         audio_url = None
@@ -590,22 +599,71 @@ def _call_qwen3_mirror(
 
         if not audio_url:
             logging.error("Qwen3-TTS (%s) не вернул URL аудио: %s", mirror["name"], result_data)
-            return None, False
+            return None, False, False
 
         remaining = deadline - time.monotonic()
         if remaining <= 1:
             logging.warning("Qwen3-TTS (%s) exceeded wall-clock timeout before audio download (%ds)", mirror["name"], timeout)
-            return None, True
+            return None, True, False
 
         wav_bytes = _download_gradio_audio(audio_url, auth_headers, timeout=max(10, int(min(remaining, 30))))
         if wav_bytes:
             logging.info("Qwen3-TTS (%s) успешно синтезировал %d байт аудио", mirror["name"], len(wav_bytes))
-            return wav_bytes, False
+            return wav_bytes, False, False
         logging.error("Qwen3-TTS (%s): не удалось скачать аудио с %s", mirror["name"], audio_url)
-        return None, False
+        return None, False, False
     except Exception as exc:
         logging.warning("Qwen3-TTS (%s) завершился ошибкой: %s", mirror["name"], exc)
-        return None, False
+        return None, False, False
+
+
+def _call_qwen3_mirror(
+    mirror: dict,
+    clean_text: str,
+    ref_b64: str = "",
+    ref_mime: str = "audio/ogg",
+    ref_transcript: str | None = None,
+    timeout: int = 45,
+) -> tuple[bytes | None, bool]:
+    """
+    Вызывает конкретное зеркало Qwen3-TTS.
+    Для ZeroGPU-зеркал использует HUGGINGFACE_TOKEN (при наличии) с fallback на анонимный вызов.
+    Возвращает (audio_bytes, should_cooldown).
+    """
+    is_zerogpu = bool(mirror.get("zerogpu"))
+    deadline = time.monotonic() + max(5, int(timeout))
+    # Не отправляем HF-токен сторонним CPU-зеркалам; для ZeroGPU-зеркал передаём токен
+    # для доступа к аккаунтной квоте, а при ошибке пробуем анонимный вызов.
+    token = (HUGGINGFACE_TOKEN or "").strip() if is_zerogpu else ""
+    auth_headers: dict[str, str] = {"Authorization": f"Bearer {token}"} if token else {}
+
+    wav_bytes, should_cooldown, allow_anon_retry = _attempt_qwen3_mirror(
+        mirror=mirror,
+        clean_text=clean_text,
+        ref_b64=ref_b64,
+        ref_mime=ref_mime,
+        ref_transcript=ref_transcript,
+        auth_headers=auth_headers,
+        deadline=deadline,
+        timeout=timeout,
+    )
+    if wav_bytes:
+        return wav_bytes, False
+    if allow_anon_retry and (deadline - time.monotonic()) >= 5:
+        wav_anon, anon_cooldown, _ = _attempt_qwen3_mirror(
+            mirror=mirror,
+            clean_text=clean_text,
+            ref_b64=ref_b64,
+            ref_mime=ref_mime,
+            ref_transcript=ref_transcript,
+            auth_headers={},
+            deadline=deadline,
+            timeout=timeout,
+        )
+        if wav_anon:
+            return wav_anon, False
+        return None, (should_cooldown or anon_cooldown)
+    return None, should_cooldown
 
 
 def _qwen3_tts(
@@ -613,7 +671,7 @@ def _qwen3_tts(
     ref_b64: str = "",
     ref_mime: str = "audio/ogg",
     ref_transcript: str | None = None,
-    timeout: int = 75,
+    timeout: int = 120,
 ) -> bytes | None:
     """Синтезирует русскую речь исключительно через пул зеркал Qwen/Qwen3-TTS."""
     clean_text = _normalize_text_for_tts(text)
@@ -631,7 +689,8 @@ def _qwen3_tts(
         remaining = overall_deadline - time.monotonic()
         if remaining < 5:
             break
-        per_mirror_timeout = int(min(remaining, 35))
+        mirror_cap = 55 if mirror.get("zerogpu") else 75
+        per_mirror_timeout = int(min(remaining, mirror_cap))
         wav_bytes, should_cooldown = _call_qwen3_mirror(
             mirror,
             clean_text=clean_text,
@@ -841,9 +900,9 @@ def synthesize_speech(
     ref_mime: str = "audio/ogg",
     ref_transcript: str | None = None,
     reference_id: str | None = None,
-    timeout: int = 75,
+    timeout: int = 120,
     mood: str | None = None,
-    max_total_seconds: float = 95.0,
+    max_total_seconds: float = 120.0,
 ) -> bytes | None:
     """
     Озвучивает текст голосом через единственную модель Qwen/Qwen3-TTS
@@ -862,7 +921,7 @@ def synthesize_speech(
         return None
 
     start_ts = time.monotonic()
-    chunk_timeout = min(timeout, 75)
+    chunk_timeout = min(timeout, 120)
     audio_parts = []
     for idx, chunk in enumerate(chunks):
         if idx > 0 and (time.monotonic() - start_ts) >= max_total_seconds:
