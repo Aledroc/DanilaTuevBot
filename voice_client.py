@@ -452,7 +452,7 @@ def _prepare_reference_for_qwen3(
 def _download_gradio_audio(audio_url: str, auth_headers: dict[str, str], timeout: int = 60) -> bytes | None:
     """Скачивает сгенерированный аудиофайл с Gradio Space (с Range-fallback при обрыве потока)."""
     try:
-        resp = requests.get(audio_url, headers=auth_headers, timeout=(10, min(timeout, 12)))
+        resp = requests.get(audio_url, headers=auth_headers, timeout=(10, min(timeout, 5)))
         resp.raise_for_status()
         if resp.content:
             return resp.content
@@ -463,7 +463,7 @@ def _download_gradio_audio(audio_url: str, auth_headers: dict[str, str], timeout
         buf = bytearray()
         pos = 0
         total = None
-        chunk_size = 32768
+        chunk_size = 8192
         while total is None or pos < total:
             end = pos + chunk_size - 1
             if total is not None:
