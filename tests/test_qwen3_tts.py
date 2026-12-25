@@ -18,9 +18,11 @@ def _make_dummy_wav(frames: int = 240, sample_rate: int = 24000) -> bytes:
 
 
 class Qwen3TTSTests(unittest.TestCase):
-    def test_only_qwen3_model_present_no_legacy_fallbacks(self):
-        for removed in ("_f5_russian_tts", "_fish_audio_tts", "_openrouter_tts", "_get_f5_client"):
+    def test_fish_audio_primary_and_no_old_f5_openrouter(self):
+        for removed in ("_f5_russian_tts", "_openrouter_tts", "_get_f5_client"):
             self.assertFalse(hasattr(voice_client, removed), f"Legacy TTS helper {removed} still present")
+        self.assertTrue(hasattr(voice_client, "_fish_audio_tts"))
+        self.assertEqual(voice_client.FISH_AUDIO_MODEL, "s3-pro-free")
 
     def test_detect_mood_from_hint(self):
         self.assertEqual(voice_client.detect_mood("Привет", "Злой и агрессивный"), "angry")
@@ -38,17 +40,26 @@ class Qwen3TTSTests(unittest.TestCase):
         self.assertEqual(voice_client.detect_mood("Погнали! Вот это жесть!"), "excited")
         self.assertEqual(voice_client.detect_mood("Купил хлеб в магазине у дома."), "neutral")
 
-    def test_synthesize_single_chunk_uses_only_qwen3(self):
+    def test_synthesize_single_chunk_prefers_fish_audio_and_falls_back_to_qwen3(self):
+        fake_ogg = b"OggS\x00fish_audio_s3_pro_free"
         fake_wav = _make_dummy_wav()
-        with patch.object(voice_client, "_qwen3_tts", return_value=fake_wav) as mock_qwen:
-            out = voice_client._synthesize_single_chunk("Тестовый текст", ref_b64="", ref_transcript="ref")
-        self.assertEqual(out, fake_wav)
-        mock_qwen.assert_called_once()
+        voice_client._fish_audio_cooldown_until = 0.0
 
-        with patch.object(voice_client, "_qwen3_tts", return_value=None) as mock_qwen_fail:
-            out_fail = voice_client._synthesize_single_chunk("Тестовый текст")
-        self.assertIsNone(out_fail)
-        mock_qwen_fail.assert_called_once()
+        with patch.object(voice_client, "FISH_AUDIO_API_KEY", "sk-fish-test"), \
+             patch.object(voice_client, "_fish_audio_tts", return_value=fake_ogg) as mock_fish, \
+             patch.object(voice_client, "_qwen3_tts", return_value=fake_wav) as mock_qwen:
+            out = voice_client._synthesize_single_chunk("Тестовый текст", ref_b64="", ref_transcript="ref")
+        self.assertEqual(out, fake_ogg)
+        mock_fish.assert_called_once()
+        mock_qwen.assert_not_called()
+
+        with patch.object(voice_client, "FISH_AUDIO_API_KEY", "sk-fish-test"), \
+             patch.object(voice_client, "_fish_audio_tts", return_value=None) as mock_fish_fail, \
+             patch.object(voice_client, "_qwen3_tts", return_value=fake_wav) as mock_qwen_fb:
+            out_fb = voice_client._synthesize_single_chunk("Тестовый текст")
+        self.assertEqual(out_fb, fake_wav)
+        mock_fish_fail.assert_called_once()
+        mock_qwen_fb.assert_called_once()
 
     def test_apply_mood_prosody_neutral_and_missing_ffmpeg(self):
         fake_wav = _make_dummy_wav()
@@ -66,7 +77,8 @@ class Qwen3TTSTests(unittest.TestCase):
     def test_synthesize_speech_forwards_mood_to_prosody(self):
         fake_wav = _make_dummy_wav()
         modulated_wav = _make_dummy_wav(frames=300)
-        with patch.object(voice_client, "_qwen3_tts", return_value=fake_wav) as mock_qwen, \
+        with patch.object(voice_client, "_fish_audio_tts", return_value=None), \
+             patch.object(voice_client, "_qwen3_tts", return_value=fake_wav) as mock_qwen, \
              patch.object(voice_client, "_apply_mood_prosody", return_value=modulated_wav) as mock_prosody, \
              patch.object(voice_client, "_convert_audio_to_ogg", return_value=None):
             res = voice_client.synthesize_speech(
@@ -81,7 +93,8 @@ class Qwen3TTSTests(unittest.TestCase):
     def test_synthesize_speech_converts_wav_to_ogg_when_available(self):
         fake_wav = _make_dummy_wav()
         fake_ogg = b"OggS\x00dummy_opus"
-        with patch.object(voice_client, "_qwen3_tts", return_value=fake_wav), \
+        with patch.object(voice_client, "_fish_audio_tts", return_value=None), \
+             patch.object(voice_client, "_qwen3_tts", return_value=fake_wav), \
              patch.object(voice_client, "_convert_audio_to_ogg", return_value=fake_ogg) as mock_ogg:
             res = voice_client.synthesize_speech("Обычная фраза")
         self.assertEqual(res, fake_ogg)
@@ -263,10 +276,9 @@ class Qwen3TTSTests(unittest.TestCase):
         voice_client._mirror_cooldown_until.clear()
         called_mirrors = []
         now = voice_client.time.time()
-        voice_client._mirror_cooldown_until["qwen3-official-gpu"] = now + 800
-        voice_client._mirror_cooldown_until["qwen3-gpu-katyado"] = now + 700
-        voice_client._mirror_cooldown_until["qwen3-cpu-nagatori"] = now + 150
-        voice_client._mirror_cooldown_until["qwen3-cpu-ayush"] = now + 50
+        for idx, mirror in enumerate(voice_client.QWEN3_TTS_MIRRORS):
+            voice_client._mirror_cooldown_until[mirror["name"]] = now + 800 - idx * 50
+        voice_client._mirror_cooldown_until["qwen3-cpu-ayush"] = now + 10
 
         def fake_mirror_call(mirror, clean_text, ref_b64="", ref_mime="audio/ogg", ref_transcript=None, timeout=120):
             called_mirrors.append(mirror["name"])

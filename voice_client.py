@@ -12,7 +12,15 @@ from pathlib import Path
 
 import requests
 
+try:
+    import msgpack
+except ImportError:
+    msgpack = None
+
 from config import (
+    FISH_AUDIO_API_KEY,
+    FISH_AUDIO_TTS_URL,
+    FISH_AUDIO_MODEL,
     NORDROUTER_API_KEY,
     STT_API_URL,
     STT_MODEL,
@@ -53,10 +61,59 @@ QWEN3_TTS_MIRRORS = [
         "model_size": "0.6B",
         "zerogpu": False,
     },
+    {
+        "name": "qwen3-gpu-multimodalart",
+        "host": "https://multimodalart-qwen3-tts.hf.space",
+        "endpoint": "generate_voice_clone",
+        "mode": "clone_full",
+        "model_size": "1.7B",
+        "zerogpu": True,
+    },
+    {
+        "name": "qwen3-gpu-barreler",
+        "host": "https://barreler-qwen3-tts.hf.space",
+        "endpoint": "generate_voice_clone",
+        "mode": "clone_full",
+        "model_size": "1.7B",
+        "zerogpu": True,
+    },
+    {
+        "name": "qwen3-gpu-hoolatech",
+        "host": "https://hoolatech-qwen3-tts.hf.space",
+        "endpoint": "generate_voice_clone",
+        "mode": "clone_full",
+        "model_size": "1.7B",
+        "zerogpu": True,
+    },
+    {
+        "name": "qwen3-gpu-tonystark",
+        "host": "https://tonystark1234-qwen3-tts.hf.space",
+        "endpoint": "generate_voice_clone",
+        "mode": "clone_full",
+        "model_size": "1.7B",
+        "zerogpu": True,
+    },
+    {
+        "name": "qwen3-gpu-israelkw",
+        "host": "https://israelkw-qwen3-tts.hf.space",
+        "endpoint": "generate_voice_clone",
+        "mode": "clone_full",
+        "model_size": "1.7B",
+        "zerogpu": True,
+    },
+    {
+        "name": "qwen3-gpu-iceyer",
+        "host": "https://iceyer-qwen3-tts.hf.space",
+        "endpoint": "generate_voice_clone",
+        "mode": "clone_full",
+        "model_size": "1.7B",
+        "zerogpu": True,
+    },
 ]
 _ZEROGPU_COOLDOWN_SEC = 900.0
 _MIRROR_TIMEOUT_COOLDOWN_SEC = 180.0
 _mirror_cooldown_until: dict[str, float] = {}
+_fish_audio_cooldown_until: float = 0.0
 _tts_lock = threading.Lock()
 _VOICES_DIR = Path(__file__).resolve().parent / "voices"
 QWEN3_DEFAULT_REF_URL = "https://raw.githubusercontent.com/Aledroc/DanilaTuevBot/main/voices/danila.ogg"
@@ -373,6 +430,183 @@ def _stitch_audio_streams(chunks: list[bytes]) -> bytes:
         return _stitch_ogg_opus_streams(valid)
 
     return b"".join(valid)
+
+
+def _pack_msgpack_fallback(obj) -> bytes:
+    """Минимальный чистый Python-сериализатор MessagePack на случай отсутствия пакета msgpack."""
+    import struct
+    if obj is None:
+        return b"\xc0"
+    if isinstance(obj, bool):
+        return b"\xc3" if obj else b"\xc2"
+    if isinstance(obj, int):
+        if 0 <= obj <= 0x7F:
+            return bytes([obj])
+        if -32 <= obj < 0:
+            return struct.pack("b", obj)
+        if 0 <= obj <= 0xFFFF:
+            return b"\xcd" + struct.pack(">H", obj)
+        if 0 <= obj <= 0xFFFFFFFF:
+            return b"\xce" + struct.pack(">I", obj)
+        return b"\xd3" + struct.pack(">q", obj)
+    if isinstance(obj, float):
+        return b"\xcb" + struct.pack(">d", obj)
+    if isinstance(obj, bytes):
+        n = len(obj)
+        if n < 256:
+            return b"\xc4" + bytes([n]) + obj
+        if n < 65536:
+            return b"\xc5" + struct.pack(">H", n) + obj
+        return b"\xc6" + struct.pack(">I", n) + obj
+    if isinstance(obj, str):
+        b = obj.encode("utf-8")
+        n = len(b)
+        if n < 32:
+            return bytes([0xA0 | n]) + b
+        if n < 256:
+            return b"\xd9" + bytes([n]) + b
+        if n < 65536:
+            return b"\xda" + struct.pack(">H", n) + b
+        return b"\xdb" + struct.pack(">I", n) + b
+    if isinstance(obj, (list, tuple)):
+        n = len(obj)
+        head = bytes([0x90 | n]) if n < 16 else (b"\xdc" + struct.pack(">H", n))
+        return head + b"".join(_pack_msgpack_fallback(x) for x in obj)
+    if isinstance(obj, dict):
+        n = len(obj)
+        head = bytes([0x80 | n]) if n < 16 else (b"\xde" + struct.pack(">H", n))
+        parts = [head]
+        for k, v in obj.items():
+            parts.append(_pack_msgpack_fallback(k))
+            parts.append(_pack_msgpack_fallback(v))
+        return b"".join(parts)
+    raise TypeError(f"Unsupported msgpack type: {type(obj)}")
+
+
+def _fish_audio_tts(
+    text: str,
+    ref_b64: str = "",
+    ref_mime: str = "audio/ogg",
+    ref_transcript: str | None = None,
+    reference_id: str | None = None,
+    timeout: int = 60,
+) -> bytes | None:
+    """Синтезирует речь через Fish Audio API (основная модель s3-pro-free) с клонированием голоса."""
+    global _fish_audio_cooldown_until
+    if not FISH_AUDIO_API_KEY:
+        logging.warning("Fish Audio TTS skipped: FISH_AUDIO_API_KEY is not configured")
+        return None
+
+    clean_text = _normalize_text_for_tts(text)
+    if not clean_text:
+        return None
+
+    headers = {
+        "Authorization": f"Bearer {FISH_AUDIO_API_KEY}",
+        "model": FISH_AUDIO_MODEL or "s3-pro-free",
+    }
+
+    raw_audio_bytes = None
+    transcript = (ref_transcript or "").strip()
+    if ref_b64:
+        try:
+            raw_audio_bytes = base64.b64decode(ref_b64)
+        except Exception:
+            logging.exception("Failed to decode ref_b64 for Fish Audio")
+    if not raw_audio_bytes and not reference_id:
+        default_ogg = _VOICES_DIR / "danila.ogg"
+        if default_ogg.exists():
+            try:
+                raw_audio_bytes = default_ogg.read_bytes()
+            except Exception:
+                pass
+        if not transcript:
+            default_txt = _VOICES_DIR / "danila.txt"
+            if default_txt.exists():
+                try:
+                    transcript = default_txt.read_text(encoding="utf-8").strip()
+                except Exception:
+                    pass
+
+    logging.info(
+        "Fish Audio (%s) синтез (%d симв.): '%s'",
+        headers["model"], len(clean_text), clean_text[:60],
+    )
+    req_timeout = (10, max(15, min(int(timeout), 45)))
+    try:
+        _throttle_tts()
+        if raw_audio_bytes:
+            headers["Content-Type"] = "application/msgpack"
+            ref_item = {"audio": raw_audio_bytes}
+            if transcript:
+                ref_item["text"] = transcript[:500]
+            payload = {
+                "text": clean_text[:1500],
+                "format": "opus",
+                "references": [ref_item],
+                "temperature": 0.65,
+                "top_p": 0.8,
+                "latency": "balanced",
+                "normalize": True,
+                "chunk_length": 200,
+            }
+            if reference_id:
+                payload["reference_id"] = reference_id
+            packed_body = (
+                msgpack.packb(payload, use_bin_type=True)
+                if msgpack is not None
+                else _pack_msgpack_fallback(payload)
+            )
+            response = requests.post(
+                FISH_AUDIO_TTS_URL,
+                headers=headers,
+                data=packed_body,
+                stream=True,
+                timeout=req_timeout,
+            )
+        else:
+            headers["Content-Type"] = "application/json"
+            payload = {
+                "text": clean_text[:1500],
+                "format": "opus",
+            }
+            if reference_id:
+                payload["reference_id"] = reference_id
+            response = requests.post(
+                FISH_AUDIO_TTS_URL,
+                headers=headers,
+                json=payload,
+                stream=True,
+                timeout=req_timeout,
+            )
+
+        chunks = []
+        for chunk in response.iter_content(chunk_size=16384):
+            if chunk:
+                chunks.append(chunk)
+        data = b"".join(chunks)
+
+        if response.status_code == 200 and data:
+            _fish_audio_cooldown_until = 0.0
+            logging.info("Fish Audio (%s) успешно синтезировал %d байт", headers["model"], len(data))
+            if data.startswith(b"OggS"):
+                return data
+            converted = _convert_audio_to_ogg(data, timeout=min(int(timeout), 30))
+            return converted or data
+
+        if response.status_code in (401, 402, 403):
+            _fish_audio_cooldown_until = time.time() + 300.0
+        elif response.status_code == 429 or response.status_code >= 500:
+            _fish_audio_cooldown_until = time.time() + 60.0
+        logging.warning(
+            "Fish Audio (%s) failed: HTTP %s %s",
+            headers["model"], response.status_code, data[:300].decode("utf-8", errors="replace"),
+        )
+        return None
+    except Exception as exc:
+        _fish_audio_cooldown_until = time.time() + 60.0
+        logging.warning("Fish Audio (%s) request failed: %s", headers["model"], exc)
+        return None
 
 
 def _hf_auth_headers() -> dict[str, str]:
@@ -840,20 +1074,31 @@ def _apply_mood_prosody(audio_bytes: bytes, mood: str, timeout: int = 30) -> byt
     speed, eq_filter = _MOOD_PROSODY_PRESETS[mood]
     atempo = max(0.5, min(2.0, speed))
     af = f"atempo={atempo:.4f}{eq_filter}"
+    is_ogg = audio_bytes.startswith(b"OggS")
     try:
         with tempfile.TemporaryDirectory() as tmp:
-            src = Path(tmp) / "in.wav"
-            dst = Path(tmp) / "out.wav"
+            src = Path(tmp) / ("in.ogg" if is_ogg else "in.wav")
+            dst = Path(tmp) / ("out.ogg" if is_ogg else "out.wav")
             src.write_bytes(audio_bytes)
+            cmd = (
+                ["ffmpeg", "-y", "-i", str(src), "-af", af, "-c:a", "libopus", "-f", "ogg", str(dst)]
+                if is_ogg
+                else ["ffmpeg", "-y", "-i", str(src), "-af", af, "-f", "wav", str(dst)]
+            )
             subprocess.run(
-                ["ffmpeg", "-y", "-i", str(src), "-af", af, "-f", "wav", str(dst)],
+                cmd,
                 check=True,
                 timeout=timeout,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
             )
             processed = dst.read_bytes()
-            if processed.startswith(b"RIFF") and len(processed) > 44:
+            valid = (
+                (processed.startswith(b"OggS") and len(processed) > 64)
+                if is_ogg
+                else (processed.startswith(b"RIFF") and len(processed) > 44)
+            )
+            if valid:
                 logging.info("Applied mood prosody '%s' (%d -> %d bytes)", mood, len(audio_bytes), len(processed))
                 return processed
     except FileNotFoundError:
@@ -1000,9 +1245,29 @@ def _synthesize_single_chunk(
     ref_mime: str = "audio/ogg",
     ref_transcript: str | None = None,
     reference_id: str | None = None,
-    timeout: int = 75,
+    timeout: int = 150,
 ) -> bytes | None:
-    """Синтез одного фрагмента исключительно через Qwen/Qwen3-TTS."""
+    """Синтез одного фрагмента: основной движок Fish Audio (s3-pro-free), резерв — пул зеркал Qwen3-TTS."""
+    fish_skipped = False
+    if FISH_AUDIO_API_KEY:
+        if time.time() >= _fish_audio_cooldown_until:
+            try:
+                audio = _fish_audio_tts(
+                    text=text,
+                    ref_b64=ref_b64,
+                    ref_mime=ref_mime,
+                    ref_transcript=ref_transcript,
+                    reference_id=reference_id,
+                    timeout=min(timeout, 45),
+                )
+                if audio:
+                    return audio
+                logging.warning("Fish Audio did not produce audio, falling back to Qwen3-TTS mirrors")
+            except Exception as fish_err:
+                logging.warning("Fish Audio execution error: %s, falling back to Qwen3-TTS mirrors", fish_err)
+        else:
+            fish_skipped = True
+
     try:
         audio = _qwen3_tts(
             text=text,
@@ -1016,4 +1281,20 @@ def _synthesize_single_chunk(
         logging.warning("Qwen3-TTS did not produce audio")
     except Exception as qwen_err:
         logging.warning("Qwen3-TTS execution error: %s", qwen_err)
+
+    # Если все зеркала Qwen3-TTS не ответили, а Fish Audio пропускали из-за cooldown — последняя попытка
+    if fish_skipped and FISH_AUDIO_API_KEY:
+        try:
+            audio = _fish_audio_tts(
+                text=text,
+                ref_b64=ref_b64,
+                ref_mime=ref_mime,
+                ref_transcript=ref_transcript,
+                reference_id=reference_id,
+                timeout=30,
+            )
+            if audio:
+                return audio
+        except Exception as fish_retry_err:
+            logging.warning("Fish Audio last-resort retry failed: %s", fish_retry_err)
     return None

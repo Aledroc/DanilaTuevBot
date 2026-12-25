@@ -57,6 +57,7 @@ HUGGINGFACE_TOKEN = os.getenv('HUGGINGFACE_TOKEN', "".join(_HF_PARTS)).strip()
 # Fish Audio direct TTS credentials (set FISH_AUDIO_API_KEY in environment or config).
 FISH_AUDIO_API_KEY = os.getenv('FISH_AUDIO_API_KEY', 'sk-fish-9Gk1DW-UdDIzRRE7dL0GTyXpJpUdIKG270r4zIDNGS4').strip()
 FISH_AUDIO_TTS_URL = os.getenv('FISH_AUDIO_TTS_URL', 'https://api.fish.audio/v1/tts')
+FISH_AUDIO_MODEL = os.getenv('FISH_AUDIO_MODEL', 's3-pro-free').strip()
 # Fallback OpenRouter TTS credentials
 OPENROUTER_API_KEY = os.getenv(
     'OPENROUTER_API_KEY',
