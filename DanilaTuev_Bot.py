@@ -343,7 +343,13 @@ def generate_image_cmd(message):
                 bot.delete_message(cid, status_msg.message_id)
             except Exception:
                 pass
-        bot.send_message(cid, "<i>*в сердцах порвал холст*</i> Тьфу, краска кончилась! Ошибка генерации.", parse_mode='HTML')
+        from chat_manager import send_voiced_or_text
+        send_voiced_or_text(
+            cid,
+            "<i>*в сердцах порвал холст*</i> Тьфу, краска кончилась! Ошибка генерации.",
+            speech_text="Тьфу, краска кончилась! Ошибка генерации.",
+            reply_to=message,
+        )
 
 
 
@@ -685,7 +691,13 @@ def handle_media(message):
         inventory_user_id=message.from_user.id if addressed and message.from_user else None,
         inventory_user_name=user_name,
     ):
-        bot.reply_to(message, "<i>*хмурится*</i> Да ну, ерунда какая-то.", parse_mode='HTML')
+        from chat_manager import send_voiced_or_text
+        send_voiced_or_text(
+            cid,
+            "<i>*хмурится*</i> Да ну, ерунда какая-то.",
+            speech_text="Да ну, ерунда какая-то.",
+            reply_to=message,
+        )
         bot.send_chat_action(cid, 'typing')
         time.sleep(random.uniform(2.0, 3.5))
         if not _generate_and_send(
@@ -861,10 +873,12 @@ def handle_text(message):
         inventory_target_user_name=container_loss_target[1] if container_loss_target else None,
         pre_granted_items=daily_reward_added,
     ):
-        bot.send_message(
+        from chat_manager import send_voiced_or_text
+        send_voiced_or_text(
             cid,
             "<i>*бормочет себе под нос*</i> Тьфу, мысль потерял... О чём бишь мы?",
-            parse_mode='HTML',
+            speech_text="Тьфу, мысль потерял... О чём бишь мы?",
+            reply_to=message,
         )
         bot.send_chat_action(cid, 'typing')
         time.sleep(random.uniform(2.0, 3.5))

@@ -511,10 +511,10 @@ def sync_archetype_to_chat(chat_id: int, archetype_title: str, desc: str, archet
     )
 
     try:
-        bot.send_message(
+        send_voiced_or_text(
             chat_id,
             announcement,
-            parse_mode='HTML',
+            speech_text=f"В сцене появляется {new_name}. {archetype_title or 'Персонаж'}.",
         )
     except Exception as e:
         logging.warning("sync_archetype_to_chat: не удалось отправить анонс в чат %s: %s", chat_id, e)
@@ -641,10 +641,10 @@ def process_chat_daily_reset(cid: int, target_date: str = "") -> bool:
         )
 
         try:
-            bot.send_message(
+            send_voiced_or_text(
                 cid,
                 f"🌅 Наступила полночь: в чат заходит <b>{html.escape(new_state['full_name'])}</b> ({html.escape(next_title)}).",
-                parse_mode='HTML',
+                speech_text=f"Наступила полночь: в чат заходит {new_state['full_name']}, {next_title}.",
             )
         except Exception as ann_err:
             logging.warning("Не удалось отправить объявление о новом персонаже в чат %s: %s", cid, ann_err)
@@ -775,9 +775,19 @@ def announce_weekly_cup_winners(chat_id: int | None = None, season_id: str | Non
         if not target_chats:
             target_chats = list(chat_states.keys())
 
+    speech_lines = [
+        "Итоги еженедельного кубка чата! Турнирная неделя завершена, герои арены получают свои заслуженные награды."
+    ]
+    for w in winners:
+        speech_lines.append(
+            f"{w['rank']} место — {w['user_name']}, звание «{w['title']}» и {w['coins']} монет."
+        )
+    speech_lines.append("Поздравляем чемпионов! Очки сброшены для нового сезона, арена снова открыта!")
+    speech_cup_text = " ".join(speech_lines)
+
     for cid in target_chats:
         try:
-            bot.send_message(cid, text, parse_mode='HTML')
+            send_voiced_or_text(cid, text, speech_text=speech_cup_text)
         except Exception:
             pass
     return winners
@@ -1097,11 +1107,11 @@ def _handle_death(cid, state: dict):
             logging.warning("_handle_death: не удалось обновить активный архетип в БД для %s: %s", cid, persist_err)
 
     try:
-        bot.send_message(
+        send_voiced_or_text(
             cid,
             f"⚰️ <b>{html.escape(old_name)}</b> выбывает из истории.\n"
             f"В сцену входит <b>{html.escape(state['full_name'])}</b>.",
-            parse_mode='HTML',
+            speech_text=f"{old_name} выбывает из истории. В сцену входит {state['full_name']}.",
         )
     except Exception:
         pass
@@ -1156,7 +1166,13 @@ def _prepare_turn(chat_id: int) -> tuple:
 def _speech_text(plain: str) -> str:
     """Убирает *действия* и лишние пробелы — озвучивать нужно только слова персонажа."""
     t = re.sub(r'\*[^*]*\*', ' ', plain)
-    return re.sub(r'\s+', ' ', t).strip()
+    t = re.sub(r'\s+', ' ', t).strip()
+    if not t and plain:
+        # Если реплика целиком оказалась в *курсиве* или состоит из действия,
+        # не сбрасываем озвучку в текст — читаем очищенный текст.
+        t = re.sub(r'\*', '', plain)
+        t = re.sub(r'\s+', ' ', t).strip()
+    return t
 
 
 def _maybe_send_voice(cid, plain: str, reply_to=None) -> bool:
@@ -1221,12 +1237,38 @@ def _maybe_send_voice(cid, plain: str, reply_to=None) -> bool:
         if audio:
             logging.info("Sending Telegram voice message: %d bytes", len(audio))
             ext = 'wav' if audio.startswith(b'RIFF') else 'ogg'
-            bot.send_voice(
-                cid, (f'voice.{ext}', audio),
-                reply_to_message_id=reply_to.message_id if reply_to is not None else None,
-                timeout=45,
-            )
-            return True
+            reply_id = reply_to.message_id if reply_to is not None else None
+            last_err = None
+            for attempt in range(3):
+                try:
+                    bot.send_voice(
+                        cid, (f'voice.{ext}', audio),
+                        reply_to_message_id=reply_id,
+                        timeout=45,
+                    )
+                    return True
+                except Exception as send_err:
+                    last_err = send_err
+                    err_low = str(send_err).lower()
+                    if reply_id is not None and ("reply" in err_low or "message not found" in err_low):
+                        logging.warning("send_voice reply target missing, retrying without reply_to_message_id")
+                        reply_id = None
+                        continue
+                    if attempt < 2:
+                        logging.warning("send_voice attempt %d failed (%s), retrying...", attempt + 1, send_err)
+                        time.sleep(1.0)
+            if ext == 'wav':
+                try:
+                    bot.send_audio(
+                        cid, ('voice.wav', audio),
+                        reply_to_message_id=reply_id,
+                        timeout=45,
+                    )
+                    return True
+                except Exception as audio_err:
+                    logging.warning("Fallback send_audio also failed: %s", audio_err)
+            logging.warning("Failed to send Telegram voice message after retries: %s", last_err)
+            return False
         else:
             logging.error("TTS returned no audio for chat %s", cid)
             return False
@@ -1234,6 +1276,29 @@ def _maybe_send_voice(cid, plain: str, reply_to=None) -> bool:
         stop_pulse.set()
         logging.warning("Failed to send Telegram voice message: %s", voice_err)
         return False
+
+
+def send_voiced_or_text(
+    cid,
+    html_text: str,
+    speech_text: str | None = None,
+    reply_to=None,
+    parse_mode: str = 'HTML',
+) -> bool:
+    """Если в чате включена озвучка — пытается отправить голосовое; иначе отправляет текст.
+    Возвращает True, если отправлено голосовое, False если отправлен текст.
+    """
+    plain = speech_text
+    if plain is None:
+        plain = re.sub(r'</?i>', '*', html_text)
+        plain = re.sub(r'(?is)<.*?>', '', plain).strip()
+    if plain and _maybe_send_voice(cid, plain, reply_to=reply_to):
+        return True
+    if reply_to is not None:
+        bot.reply_to(reply_to, html_text, parse_mode=parse_mode)
+    else:
+        bot.send_message(cid, html_text, parse_mode=parse_mode)
+    return False
 
 
 def _deliver_reply(cid, processed, raw, reply_to=None):

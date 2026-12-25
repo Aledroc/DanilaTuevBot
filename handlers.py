@@ -487,10 +487,12 @@ def set_theme(message):
                 inventory_store.record_archetype_use(message.from_user.id, key)
             except Exception:
                 pass
-        bot.send_message(
+        from chat_manager import send_voiced_or_text
+        send_voiced_or_text(
             cid,
             f"🎭 Архетип принят. Теперь я <b>{chat_states[cid]['full_name']}</b>.",
-            parse_mode='HTML',
+            speech_text=f"Архетип принят. Теперь я {chat_states[cid]['full_name']}.",
+            reply_to=message,
         )
         return
 
@@ -507,11 +509,13 @@ def set_theme(message):
             except Exception:
                 pass
         author = f" от <i>{html.escape(found_custom.get('created_by_name') or 'Игрока')}</i>" if found_custom.get('created_by_name') else ""
-        bot.send_message(
+        from chat_manager import send_voiced_or_text
+        send_voiced_or_text(
             cid,
             f"🎭 Принят пользовательский архетип <b>{html.escape(found_custom['title'])}</b>{author}!\n"
             f"Теперь я <b>{chat_states[cid]['full_name']}</b>.",
-            parse_mode='HTML',
+            speech_text=f"Принят пользовательский архетип {found_custom['title']}! Теперь я {chat_states[cid]['full_name']}.",
+            reply_to=message,
         )
         return
 
@@ -904,7 +908,13 @@ def manual_daily_recap_cmd(message):
                 parse_mode='HTML'
             )
     else:
-        bot.reply_to(message, "Сегодня в качалке было подозрительно тихо... Итог подводить рано!")
+        from chat_manager import send_voiced_or_text
+        send_voiced_or_text(
+            cid,
+            "Сегодня в качалке было подозрительно тихо... Итог подводить рано!",
+            speech_text="Сегодня в качалке было подозрительно тихо... Итог подводить рано!",
+            reply_to=message,
+        )
 
 
 @bot.message_handler(commands=['hall', 'fame', 'top'])

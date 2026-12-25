@@ -258,6 +258,69 @@ class Qwen3TTSTests(unittest.TestCase):
             self.assertFalse(cd_cpu)
             self.assertEqual(seen_headers, [{}])
 
+    def test_all_mirrors_in_cooldown_still_attempts_soonest_and_recovers(self):
+        fake_wav = _make_dummy_wav()
+        voice_client._mirror_cooldown_until.clear()
+        called_mirrors = []
+        now = voice_client.time.time()
+        voice_client._mirror_cooldown_until["qwen3-official-gpu"] = now + 800
+        voice_client._mirror_cooldown_until["qwen3-gpu-katyado"] = now + 700
+        voice_client._mirror_cooldown_until["qwen3-cpu-nagatori"] = now + 150
+        voice_client._mirror_cooldown_until["qwen3-cpu-ayush"] = now + 50
+
+        def fake_mirror_call(mirror, clean_text, ref_b64="", ref_mime="audio/ogg", ref_transcript=None, timeout=120):
+            called_mirrors.append(mirror["name"])
+            return fake_wav, False
+
+        try:
+            with patch.object(voice_client, "_call_qwen3_mirror", side_effect=fake_mirror_call):
+                out = voice_client._qwen3_tts("Проверка восстановления")
+            self.assertEqual(out, fake_wav)
+            self.assertEqual(called_mirrors, ["qwen3-cpu-ayush"])
+            self.assertNotIn("qwen3-cpu-ayush", voice_client._mirror_cooldown_until)
+        finally:
+            voice_client._mirror_cooldown_until.clear()
+
+    def test_speech_text_does_not_drop_italic_only_reply(self):
+        self.assertEqual(chat_manager._speech_text("*кивает* Привет!"), "Привет!")
+        self.assertEqual(chat_manager._speech_text("*молча кивает и улыбается*"), "молча кивает и улыбается")
+
+    def test_maybe_send_voice_retries_without_reply_when_target_deleted(self):
+        cid = 123456789
+        fake_wav = _make_dummy_wav()
+        orig_enabled = chat_manager.voice_enabled.get(cid)
+        orig_ref = chat_manager.voice_refs.get(cid)
+        reply_msg = MagicMock()
+        reply_msg.message_id = 42
+        call_kwargs = []
+
+        def fake_send_voice(chat_id, voice, **kwargs):
+            call_kwargs.append(dict(kwargs))
+            if kwargs.get("reply_to_message_id") is not None:
+                raise RuntimeError("Bad Request: message to be replied not found")
+
+        try:
+            chat_manager.voice_enabled[cid] = True
+            chat_manager.voice_refs[cid] = {"audio_b64": "", "mime": "audio/ogg", "transcript": "ref"}
+            with patch.object(chat_manager.inventory_store, "get_chat_mood_override", return_value=None), \
+                 patch.object(chat_manager, "synthesize_speech", return_value=fake_wav), \
+                 patch.object(chat_manager.bot, "send_chat_action"), \
+                 patch.object(chat_manager.bot, "send_voice", side_effect=fake_send_voice):
+                ok = chat_manager._maybe_send_voice(cid, "Привет!", reply_to=reply_msg)
+            self.assertTrue(ok)
+            self.assertEqual(len(call_kwargs), 2)
+            self.assertEqual(call_kwargs[0].get("reply_to_message_id"), 42)
+            self.assertIsNone(call_kwargs[1].get("reply_to_message_id"))
+        finally:
+            if orig_enabled is None:
+                chat_manager.voice_enabled.pop(cid, None)
+            else:
+                chat_manager.voice_enabled[cid] = orig_enabled
+            if orig_ref is None:
+                chat_manager.voice_refs.pop(cid, None)
+            else:
+                chat_manager.voice_refs[cid] = orig_ref
+
 
 if __name__ == "__main__":
     unittest.main()
